@@ -339,6 +339,9 @@ describe("t3-custom launcher", () => {
       () =>
         Effect.gen(function* () {
           const { distDir } = yield* createTempDistDir();
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          yield* fs.writeFileString(path.join(distDir, "assets", "empty.txt"), "");
           const backend = yield* startMockBackend();
           const proxyTarget = yield* parseLoopbackHttpBackendUrl(backend.origin);
           const server = yield* startStaticServer({
@@ -359,6 +362,11 @@ describe("t3-custom launcher", () => {
           const assetRes = yield* httpGet(`${server.url}/assets/app.js`);
           assert.equal(assetRes.status, 200);
           assert.include(assetRes.headers["content-type"] ?? "", "text/javascript");
+
+          const emptyRes = yield* httpGet(`${server.url}/assets/empty.txt`);
+          assert.equal(emptyRes.status, 200);
+          assert.equal(emptyRes.body, "");
+          assert.equal(emptyRes.headers["content-length"], "0");
 
           const missingAssetRes = yield* httpGet(`${server.url}/assets/does-not-exist.js`);
           assert.equal(missingAssetRes.status, 404);
@@ -586,6 +594,73 @@ while true; do sleep 0.05; done
   });
 
   describe("streaming static assets", () => {
+    it.live.each([
+      { failAfterChunk: false, scenario: "before its first chunk" },
+      { failAfterChunk: true, scenario: "after its first chunk" },
+    ])("handles a file stream failure $scenario", ({ failAfterChunk }) =>
+      Effect.gen(function* () {
+        const baseFs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { distDir } = yield* createTempDistDir();
+        const assetPath = path.join(distDir, "assets", "app.js");
+        const missingPath = path.join(distDir, "missing-stream-file");
+        let releaseFailure!: () => void;
+        const failureGate = new Promise<void>((resolve) => {
+          releaseFailure = resolve;
+        });
+        const failingFs: FileSystem.FileSystem = {
+          ...baseFs,
+          stream: (targetPath, options) => {
+            if (targetPath !== assetPath) return baseFs.stream(targetPath, options);
+            const failure = Stream.fromEffect(Effect.promise(() => failureGate)).pipe(
+              Stream.flatMap(() => baseFs.stream(missingPath)),
+            );
+            return failAfterChunk
+              ? Stream.concat(Stream.make(new TextEncoder().encode("partial")), failure)
+              : baseFs.stream(missingPath);
+          },
+        };
+        const { server, closeServer } = createStaticServer(failingFs, path, distDir, null);
+        yield* Effect.acquireRelease(
+          Effect.callback<void>((resume) => {
+            server.once("error", (err) => resume(Effect.die(err)));
+            server.listen(0, "127.0.0.1", () => resume(Effect.void));
+          }),
+          () => closeServer,
+        );
+        const address = server.address();
+        if (address === null || typeof address !== "object") throw new Error("No address");
+        const result = yield* Effect.promise(
+          () =>
+            new Promise<{ status: number; body: string; aborted: boolean }>((resolve, reject) => {
+              const req = NodeHttp.get(`http://127.0.0.1:${address.port}/assets/app.js`, (res) => {
+                let body = "";
+                res.on("data", (chunk: Buffer) => {
+                  body += chunk.toString("utf8");
+                  if (failAfterChunk) releaseFailure();
+                });
+                res.on("end", () => resolve({ status: res.statusCode ?? 0, body, aborted: false }));
+                res.on("aborted", () =>
+                  resolve({ status: res.statusCode ?? 0, body, aborted: true }),
+                );
+                res.on("error", () => {});
+              });
+              req.on("error", reject);
+            }),
+        );
+        if (failAfterChunk) {
+          assert.equal(result.status, 200);
+          assert.equal(result.body, "partial");
+          assert.isTrue(result.aborted);
+          assert.notInclude(result.body, "Internal Server Error");
+        } else {
+          assert.equal(result.status, 500);
+          assert.equal(result.body, "Internal Server Error");
+          assert.isFalse(result.aborted);
+        }
+      }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
+
     it.live(
       "streams static files via fs.stream and stops reading when client disconnects early",
       () =>

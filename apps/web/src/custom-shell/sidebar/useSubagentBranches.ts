@@ -160,6 +160,7 @@ export function useSubagentBranches(
   const inFlightProbeKeysRef = useRef(new Set<string>());
   const probeTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const probeQueueRef = useRef<Array<{ readonly key: string; readonly ref: ScopedThreadRef }>>([]);
+  const probeUnsubscribesRef = useRef(new Map<string, () => void>());
   const familyReleasesRef = useRef(new Map<string, () => void>());
   const familyUnsubscribesRef = useRef(new Map<string, () => void>());
 
@@ -200,6 +201,7 @@ export function useSubagentBranches(
     const timers = probeTimersRef.current;
     const queue = probeQueueRef.current;
     const unsubscribes = familyUnsubscribesRef.current;
+    const probeUnsubscribes = probeUnsubscribesRef.current;
     const releases = familyReleasesRef.current;
     const inFlight = inFlightKeysRef.current;
     const inFlightProbes = inFlightProbeKeysRef.current;
@@ -214,6 +216,8 @@ export function useSubagentBranches(
         unsubscribe();
       }
       unsubscribes.clear();
+      for (const unsubscribe of probeUnsubscribes.values()) unsubscribe();
+      probeUnsubscribes.clear();
       for (const release of releases.values()) {
         release();
       }
@@ -235,9 +239,6 @@ export function useSubagentBranches(
       familyReleasesRef.current.delete(key);
     }
     inFlightKeysRef.current.delete(key);
-    if (inFlightProbeKeysRef.current.delete(key)) {
-      drainProbeQueue();
-    }
     setLoadStateByKey((current) => {
       const existing = current[key];
       if (existing === undefined || !existing.loading) return current;
@@ -249,7 +250,7 @@ export function useSubagentBranches(
   };
 
   const finishInFlight = (key: string, mode: "expand" | "probe"): void => {
-    inFlightKeysRef.current.delete(key);
+    if (mode === "expand") inFlightKeysRef.current.delete(key);
     if (mode === "probe") {
       inFlightProbeKeysRef.current.delete(key);
       drainProbeQueue();
@@ -277,10 +278,13 @@ export function useSubagentBranches(
       return;
     }
 
-    if (inFlightKeysRef.current.has(key)) {
+    if (mode === "expand" && inFlightKeysRef.current.has(key)) return;
+    if (
+      mode === "probe" &&
+      (inFlightKeysRef.current.has(key) || inFlightProbeKeysRef.current.has(key))
+    )
       return;
-    }
-    inFlightKeysRef.current.add(key);
+    if (mode === "expand") inFlightKeysRef.current.add(key);
 
     if (mode === "expand") {
       if (!familyReleasesRef.current.has(key)) {
@@ -297,10 +301,12 @@ export function useSubagentBranches(
       probedGenerationByKeyRef.current.set(key, generation);
     }
 
-    const previousUnsubscribe = familyUnsubscribesRef.current.get(key);
+    const subscriptions =
+      mode === "expand" ? familyUnsubscribesRef.current : probeUnsubscribesRef.current;
+    const previousUnsubscribe = subscriptions.get(key);
     if (previousUnsubscribe !== undefined) {
       previousUnsubscribe();
-      familyUnsubscribesRef.current.delete(key);
+      subscriptions.delete(key);
     }
 
     const familyAtom = threadFamilies.familyAtom(threadRef.environmentId, threadRef.threadId);
@@ -356,10 +362,10 @@ export function useSubagentBranches(
       if (!settledThisLoad) {
         settledThisLoad = true;
         if (mode === "probe") {
-          const unsubscribe = familyUnsubscribesRef.current.get(key);
+          const unsubscribe = probeUnsubscribesRef.current.get(key);
           if (unsubscribe !== undefined) {
             unsubscribe();
-            familyUnsubscribesRef.current.delete(key);
+            probeUnsubscribesRef.current.delete(key);
           }
         }
         finishInFlight(key, mode);
@@ -374,7 +380,7 @@ export function useSubagentBranches(
     if (settledThisLoad && mode === "probe") {
       unsubscribe();
     } else {
-      familyUnsubscribesRef.current.set(key, unsubscribe);
+      subscriptions.set(key, unsubscribe);
     }
   };
 
@@ -395,10 +401,10 @@ export function useSubagentBranches(
     if (!forceRetry && loadedGenerationByKeyRef.current.get(key) === generation) {
       return;
     }
-    if (inFlightKeysRef.current.has(key)) {
+    if (inFlightKeysRef.current.has(key) || inFlightProbeKeysRef.current.has(key)) {
       return;
     }
-    inFlightKeysRef.current.add(key);
+    if (mode === "expand") inFlightKeysRef.current.add(key);
 
     if (mode === "expand") {
       setLoadStateByKey((current) => ({
@@ -457,7 +463,8 @@ export function useSubagentBranches(
         (useAtomStore && generation === 0) ||
         probedGenerationByKeyRef.current.get(next.key) === generation ||
         loadedGenerationByKeyRef.current.get(next.key) === generation ||
-        inFlightKeysRef.current.has(next.key)
+        inFlightKeysRef.current.has(next.key) ||
+        inFlightProbeKeysRef.current.has(next.key)
       ) {
         continue;
       }
@@ -483,6 +490,27 @@ export function useSubagentBranches(
     useAtomStore,
   );
   const index = buildSubagentIndex(mergedThreads, { removedAtByKey });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- synchronize external family subscriptions with persisted expansion state and available threads
+  useEffect(() => {
+    if (!useAtomStore) return;
+    const expanded = new Set(expandedBranches.expandedBranchKeys);
+    const available = new Map(
+      mergedThreads.map((thread) => {
+        const ref = scopeThreadRef(thread.environmentId, thread.id);
+        return [scopedThreadKey(ref), ref] as const;
+      }),
+    );
+    for (const key of familyReleasesRef.current.keys()) {
+      if (!expanded.has(key) || !available.has(key)) releaseFamilySubscription(key);
+    }
+    for (const key of expanded) {
+      const ref = available.get(key);
+      if (ref && (!useAtomStore || !familyUnsubscribesRef.current.has(key))) {
+        loadFamily(ref, "expand");
+      }
+    }
+  });
 
   const hasChildren = (threadKey: string): boolean => (index.get(threadKey)?.length ?? 0) > 0;
 
@@ -524,6 +552,7 @@ export function useSubagentBranches(
       probedGenerationByKeyRef.current.get(key) === generation ||
       loadedGenerationByKeyRef.current.get(key) === generation ||
       inFlightKeysRef.current.has(key) ||
+      inFlightProbeKeysRef.current.has(key) ||
       probeTimersRef.current.has(key) ||
       probeQueueRef.current.some((entry) => entry.key === key)
     ) {
@@ -538,7 +567,8 @@ export function useSubagentBranches(
         (useAtomStore && latestGeneration === 0) ||
         probedGenerationByKeyRef.current.get(key) === latestGeneration ||
         loadedGenerationByKeyRef.current.get(key) === latestGeneration ||
-        inFlightKeysRef.current.has(key)
+        inFlightKeysRef.current.has(key) ||
+        inFlightProbeKeysRef.current.has(key)
       ) {
         return;
       }

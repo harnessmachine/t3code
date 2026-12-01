@@ -21,6 +21,7 @@ import { environmentShell } from "../../state/shell";
 import { threadFamilies } from "../../state/threads";
 import { makeThreadFixture } from "../../test-fixtures";
 import { act, fakeTimers, render } from "../../../test/render";
+import { SIDEBAR_EXPANDED_BRANCHES_KEY } from "../storage";
 import { SidebarSubagentBranch } from "./SidebarSubagentBranch";
 import { isSidebarHoverProbeEligible } from "./sidebarCustomShellState";
 import { type SidebarSubagentThreadLike } from "./subagentBranches";
@@ -838,5 +839,188 @@ describe("SidebarSubagentBranch and useSubagentBranches", () => {
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Fresh from gen 2");
     });
+  });
+  it("keeps the expanded subscription after an in-flight hover probe settles", async () => {
+    using stack = new DisposableStack();
+    stack.use(clearStorageGuard());
+    using _timers = fakeTimers();
+    const parent = makeTestThread({ id: "probe-expand", title: "Probe parent" });
+    const child = makeTestThread({
+      id: "probe-live",
+      title: "Subagent: Live",
+      parentThreadId: parent.id,
+      relationshipToParent: "subagent",
+    });
+    const fresh = makeTestThread({
+      id: "probe-fresh",
+      title: "Subagent: Fresh history",
+      parentThreadId: parent.id,
+      relationshipToParent: "subagent",
+    });
+    const shell = Atom.make({
+      generation: 1,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    const family = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>(
+      AsyncResult.initial(true),
+    );
+    const stateSpy = vi
+      .spyOn(environmentShell, "stateValueAtom")
+      .mockReturnValue(shell as ReturnType<typeof environmentShell.stateValueAtom>);
+    const mountSpy = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+    const familySpy = vi
+      .spyOn(threadFamilies, "familyAtom")
+      .mockReturnValue(family as ReturnType<typeof threadFamilies.familyAtom>);
+    stack.defer(() => {
+      stateSpy.mockRestore();
+      mountSpy.mockRestore();
+      familySpy.mockRestore();
+    });
+    await using screen = await render(
+      <SidebarBranchHarness
+        parents={[parent]}
+        allThreads={[parent, child]}
+        hoverProbeEligibleById={{ [parent.id]: true }}
+      />,
+    );
+    const row = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(ENV_ID, parent.id))}"]`,
+    )!;
+    await act(() => row.dispatchEvent(new PointerEvent("pointerover", { bubbles: true })));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(familySpy).toHaveBeenCalledTimes(1);
+    const toggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-branch-toggle="true"]',
+    )!;
+    await act(() => toggle.click());
+    expect(mountSpy).toHaveBeenCalledTimes(1);
+    await act(() =>
+      appAtomRegistry.set(
+        family,
+        AsyncResult.success({
+          snapshotSequence: 1,
+          threads: [child.source],
+        } as OrchestrationV2ThreadFamily),
+      ),
+    );
+    await act(() => {
+      appAtomRegistry.set(shell, {
+        generation: 2,
+        removedAt: new Map<ThreadId, number>(),
+      } as unknown as EnvironmentShellState);
+      appAtomRegistry.set(
+        family,
+        AsyncResult.success({
+          snapshotSequence: 2,
+          threads: [child.source, fresh.source],
+        } as OrchestrationV2ThreadFamily),
+      );
+    });
+    expect(screen.container.textContent).toContain("Fresh history");
+  });
+
+  it("loads a persisted expanded branch when its history is absent from the shell", async () => {
+    using stack = new DisposableStack();
+    stack.use(clearStorageGuard());
+    const parent = makeTestThread({ id: "persisted-parent", title: "Persisted parent" });
+    const child = makeTestThread({
+      id: "persisted-child",
+      title: "Subagent: Restored history",
+      parentThreadId: parent.id,
+      relationshipToParent: "subagent",
+    });
+    localStorage.setItem(
+      SIDEBAR_EXPANDED_BRANCHES_KEY,
+      JSON.stringify([scopedThreadKey(scopeThreadRef(ENV_ID, parent.id))]),
+    );
+    const shell = Atom.make({
+      generation: 1,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    const family = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>(
+      AsyncResult.success({
+        snapshotSequence: 1,
+        threads: [child.source],
+      } as OrchestrationV2ThreadFamily),
+    );
+    const stateSpy = vi
+      .spyOn(environmentShell, "stateValueAtom")
+      .mockReturnValue(shell as ReturnType<typeof environmentShell.stateValueAtom>);
+    const mountSpy = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+    const familySpy = vi
+      .spyOn(threadFamilies, "familyAtom")
+      .mockReturnValue(family as ReturnType<typeof threadFamilies.familyAtom>);
+    stack.defer(() => {
+      stateSpy.mockRestore();
+      mountSpy.mockRestore();
+      familySpy.mockRestore();
+    });
+    await using screen = await render(
+      <SidebarBranchHarness parents={[parent]} allThreads={[parent]} />,
+    );
+    await vi.waitFor(() => expect(screen.container.textContent).toContain("Restored history"));
+    expect(mountSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the oldest family subscription when expanding the 51st branch", async () => {
+    using stack = new DisposableStack();
+    stack.use(clearStorageGuard());
+    const parents = Array.from({ length: 51 }, (_, i) =>
+      makeTestThread({ id: `lru-${i}`, title: `Parent ${i}` }),
+    );
+    const children = parents.map((parent, i) =>
+      makeTestThread({
+        id: `lru-child-${i}`,
+        title: `Subagent: Child ${i}`,
+        parentThreadId: parent.id,
+        relationshipToParent: "subagent",
+      }),
+    );
+    localStorage.setItem(
+      SIDEBAR_EXPANDED_BRANCHES_KEY,
+      JSON.stringify(
+        parents.slice(0, 50).map((parent) => scopedThreadKey(scopeThreadRef(ENV_ID, parent.id))),
+      ),
+    );
+    const shell = Atom.make({
+      generation: 1,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    const family = Atom.make<AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>>(
+      AsyncResult.success({
+        snapshotSequence: 1,
+        threads: [],
+      } as unknown as OrchestrationV2ThreadFamily),
+    );
+    const releases = new Map<string, ReturnType<typeof vi.fn>>();
+    const stateSpy = vi
+      .spyOn(environmentShell, "stateValueAtom")
+      .mockReturnValue(shell as ReturnType<typeof environmentShell.stateValueAtom>);
+    const mountSpy = vi.spyOn(threadFamilies, "mount").mockImplementation((_registry, _env, id) => {
+      const release = vi.fn();
+      releases.set(id, release);
+      return release;
+    });
+    const familySpy = vi
+      .spyOn(threadFamilies, "familyAtom")
+      .mockReturnValue(family as ReturnType<typeof threadFamilies.familyAtom>);
+    stack.defer(() => {
+      stateSpy.mockRestore();
+      mountSpy.mockRestore();
+      familySpy.mockRestore();
+    });
+    await using screen = await render(
+      <SidebarBranchHarness parents={parents} allThreads={[...parents, ...children]} />,
+    );
+    expect(releases.size).toBe(50);
+    const toggles = screen.container.querySelectorAll<HTMLButtonElement>(
+      '[data-sidebar-branch-toggle="true"]',
+    );
+    await userEvent.click(toggles[50]!);
+    await vi.waitFor(() => expect(releases.get("lru-0")).toHaveBeenCalledTimes(1));
+    expect(releases.get("lru-1")).not.toHaveBeenCalled();
+    expect(releases.has("lru-50")).toBe(true);
   });
 });

@@ -453,21 +453,29 @@ const serveFileEffect = Effect.fn("t3Custom.serveFile")(function* (
 ) {
   const stat = yield* fs.stat(filePath);
   if (res.destroyed || res.writableEnded) return;
-  res.writeHead(statusCode, {
-    "Content-Type": getMimeType(path, filePath),
-    "Content-Length": String(stat.size),
-    "Cache-Control": "no-cache",
-  });
+  const writeHeaders = () => {
+    if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+      res.writeHead(statusCode, {
+        "Content-Type": getMimeType(path, filePath),
+        "Content-Length": String(stat.size),
+        "Cache-Control": "no-cache",
+      });
+    }
+  };
   if (req.method === "HEAD") {
+    writeHeaders();
     res.end();
     return;
   }
 
   const streamToResponse = fs.stream(filePath).pipe(
-    Stream.runForEach((chunk) => writeChunkToResponse(res, chunk)),
+    Stream.runForEach((chunk) =>
+      Effect.sync(writeHeaders).pipe(Effect.andThen(writeChunkToResponse(res, chunk))),
+    ),
     Effect.andThen(
       Effect.sync(() => {
         if (!res.destroyed && !res.writableEnded) {
+          writeHeaders();
           res.end();
         }
       }),
@@ -566,13 +574,13 @@ export function createStaticServer(
         Effect.catchCause(() =>
           Effect.sync(() => {
             if (res.destroyed) return;
-            if (!res.headersSent) {
+            if (res.headersSent) {
+              res.destroy();
+            } else if (!res.writableEnded) {
               res.writeHead(500, {
                 "Content-Type": "text/plain; charset=utf-8",
                 "Cache-Control": "no-cache",
               });
-            }
-            if (!res.writableEnded) {
               res.end("Internal Server Error");
             }
           }),
