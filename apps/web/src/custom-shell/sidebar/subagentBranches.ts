@@ -49,6 +49,19 @@ export interface BuildSubagentIndexOptions {
   readonly removedAtByKey?: ReadonlyMap<string, number> | undefined;
 }
 
+export function isAvailableSubagentThread(
+  thread: SidebarSubagentThreadLike,
+  removedAtByKey?: ReadonlyMap<string, number>,
+): boolean {
+  const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+  return (
+    thread.deletedAt === null &&
+    thread.archivedAt === null &&
+    (thread.snapshotSequence === undefined ||
+      (removedAtByKey?.get(key) ?? -1) <= thread.snapshotSequence)
+  );
+}
+
 export interface SubagentBranchNode<
   T extends SidebarSubagentThreadLike = SidebarSubagentThreadLike,
 > {
@@ -170,16 +183,7 @@ export function buildSubagentIndex<T extends SidebarSubagentThreadLike>(
   const childrenByParentKey = new Map<string, T[]>();
 
   for (const [threadKey, thread] of dedupedByThreadKey) {
-    if (thread.deletedAt !== null || thread.archivedAt !== null) {
-      continue;
-    }
-    if (
-      removedAtByKey !== undefined &&
-      thread.snapshotSequence !== undefined &&
-      (removedAtByKey.get(threadKey) ?? -1) > thread.snapshotSequence
-    ) {
-      continue;
-    }
+    if (!isAvailableSubagentThread(thread, removedAtByKey)) continue;
 
     const parentKey = resolveSubagentParentKey(thread);
     if (parentKey === null || parentKey === threadKey) {

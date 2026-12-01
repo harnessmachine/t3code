@@ -22,6 +22,7 @@ import {
   buildSubagentIndex,
   buildSubagentTree,
   familyThreadToSubagentLike,
+  isAvailableSubagentThread,
   type SidebarSubagentThreadLike,
   type SubagentBranchNode,
 } from "./subagentBranches";
@@ -496,10 +497,12 @@ export function useSubagentBranches(
     if (!useAtomStore) return;
     const expanded = new Set(expandedBranches.expandedBranchKeys);
     const available = new Map(
-      mergedThreads.map((thread) => {
-        const ref = scopeThreadRef(thread.environmentId, thread.id);
-        return [scopedThreadKey(ref), ref] as const;
-      }),
+      allThreads
+        .filter((thread) => isAvailableSubagentThread(thread, removedAtByKey))
+        .map((thread) => {
+          const ref = scopeThreadRef(thread.environmentId, thread.id);
+          return [scopedThreadKey(ref), ref] as const;
+        }),
     );
     for (const key of familyReleasesRef.current.keys()) {
       if (!expanded.has(key) || !available.has(key)) releaseFamilySubscription(key);

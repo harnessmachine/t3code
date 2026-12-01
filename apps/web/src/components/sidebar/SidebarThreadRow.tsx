@@ -1068,7 +1068,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
   const handleKeyDownCapture = (event: ReactKeyboardEvent) => {
     if (
       event.target !== event.currentTarget ||
-      !hasBranchChildren ||
+      (!hasBranchChildren && !branchExpanded) ||
       onBranchToggle === undefined
     ) {
       return;
@@ -1315,7 +1315,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     </span>
   );
   const branchToggleButton =
-    hasBranchChildren && onBranchToggle !== undefined ? (
+    (hasBranchChildren || branchExpanded) && onBranchToggle !== undefined ? (
       <button
         type="button"
         data-sidebar-branch-toggle="true"
