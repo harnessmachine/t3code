@@ -537,6 +537,16 @@ describe("sidebar thread click", () => {
 describe("sidebar settle and advance", () => {
   it("advances from the parent row when settling an open linked delegated task", async () => {
     using stack = new DisposableStack();
+    // Upstream test asserts activeOrderKey flat-mode order (aa -> ba -> ca).
+    const previousDateMode = window.localStorage.getItem(SIDEBAR_DATE_MODE_KEY);
+    window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, "false");
+    stack.defer(() => {
+      if (previousDateMode === null) {
+        window.localStorage.removeItem(SIDEBAR_DATE_MODE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, previousDateMode);
+      }
+    });
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarWorkingShelfEnabled: false });

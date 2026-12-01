@@ -16,6 +16,7 @@ import { attachSidebarTree } from "../../lib/sidebarTree";
 import { makeThreadFixture } from "../../test-fixtures";
 import { act, fakeTimers, render } from "../../../test/render";
 import { SidebarSubagentBranch } from "./SidebarSubagentBranch";
+import { isSidebarHoverProbeEligible } from "./sidebarCustomShellState";
 import { type SidebarSubagentThreadLike } from "./subagentBranches";
 import { useSubagentBranches } from "./useSubagentBranches";
 
@@ -123,9 +124,12 @@ function SidebarBranchHarness(props: HarnessProps) {
                 onUnsnooze={() => {}}
                 onUnpin={() => {}}
                 onAcknowledgeWoke={() => {}}
-                branchControl={branches.getBranchControl(ref, {
-                  hoverProbeEligible: props.hoverProbeEligibleById?.[parent.id] ?? false,
-                })}
+                hasBranchChildren={branches.hasChildren(key)}
+                branchExpanded={expanded}
+                branchHoverProbeEligible={props.hoverProbeEligibleById?.[parent.id] ?? false}
+                onBranchToggle={branches.toggleBranch}
+                onBranchHoverStart={branches.handleBranchHoverStart}
+                onBranchHoverEnd={branches.handleBranchHoverEnd}
                 preview
               />
               {expanded ? (
@@ -461,5 +465,121 @@ describe("SidebarSubagentBranch and useSubagentBranches", () => {
       pendingResolvers.get("probe-3")?.([]);
       await Promise.resolve();
     });
+  });
+
+  it("blocks hover probes outside the 4-day calendar window and cancels a pending probe on row unmount", async () => {
+    using _storage = clearStorageGuard();
+    using _timers = fakeTimers();
+
+    const nowMs = new Date(2026, 11, 10, 15, 0, 0).getTime();
+    const recentParent = makeTestThread({
+      id: "probe-recent",
+      title: "Recent thread",
+      createdAt: new Date(2026, 11, 8, 12, 0, 0).toISOString(),
+    });
+    const oldParent = makeTestThread({
+      id: "probe-old",
+      title: "Old thread",
+      createdAt: new Date(2026, 11, 5, 23, 59, 0).toISOString(),
+    });
+
+    expect(isSidebarHoverProbeEligible("active", recentParent.createdAt, nowMs)).toBe(true);
+    expect(isSidebarHoverProbeEligible("active", oldParent.createdAt, nowMs)).toBe(false);
+    expect(isSidebarHoverProbeEligible("working", oldParent.createdAt, nowMs)).toBe(false);
+    expect(isSidebarHoverProbeEligible("pinned", oldParent.createdAt, nowMs)).toBe(false);
+    expect(isSidebarHoverProbeEligible("settled", recentParent.createdAt, nowMs)).toBe(false);
+
+    const fetchThreadFamily = vi.fn(async () => []);
+
+    await using screen = await render(
+      <SidebarBranchHarness
+        parents={[recentParent, oldParent]}
+        allThreads={[recentParent, oldParent]}
+        hoverProbeEligibleById={{
+          "probe-recent": isSidebarHoverProbeEligible("active", recentParent.createdAt, nowMs),
+          "probe-old": isSidebarHoverProbeEligible("active", oldParent.createdAt, nowMs),
+        }}
+        fetchThreadFamily={fetchThreadFamily}
+      />,
+    );
+
+    const rowFor = (thread: ReturnType<typeof makeTestThread>) =>
+      screen.container.querySelector<HTMLElement>(
+        `[data-sidebar-row="${scopedThreadKey(scopeThreadRef(ENV_ID, thread.id))}"]`,
+      )!;
+
+    // Hovering outside the 4-day window never triggers a probe.
+    await act(() => {
+      rowFor(oldParent).dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(fetchThreadFamily).toHaveBeenCalledTimes(0);
+
+    // Hovering an eligible row and unmounting it before 250ms cancels the pending probe timer.
+    await act(() => {
+      rowFor(recentParent).dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    await screen.rerender(
+      <SidebarBranchHarness
+        parents={[oldParent]}
+        allThreads={[oldParent]}
+        hoverProbeEligibleById={{ "probe-old": false }}
+        fetchThreadFamily={fetchThreadFamily}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(fetchThreadFamily).toHaveBeenCalledTimes(0);
+  });
+
+  it("does not resurrect an archived subagent from cached family once the fresh shell marks it archived", async () => {
+    using _storage = clearStorageGuard();
+    const parent = makeTestThread({ id: "parent-archive", title: "Archive parent" });
+    const cachedChild = makeTestThread({
+      id: "sub-will-archive",
+      title: "Subagent: Will archive",
+      parentThreadId: "parent-archive",
+      relationshipToParent: "subagent",
+      status: "completed",
+    });
+
+    const fetchThreadFamily = vi.fn(async () => [cachedChild.source]);
+
+    await using screen = await render(
+      <SidebarBranchHarness
+        parents={[parent]}
+        allThreads={[parent, cachedChild]}
+        fetchThreadFamily={fetchThreadFamily}
+      />,
+    );
+
+    const toggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-branch-toggle="true"]',
+    )!;
+    await userEvent.click(toggle);
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Will archive");
+    });
+
+    // Fresh shell now marks the child archived; cached family must not resurrect it.
+    const archivedInShell = {
+      ...cachedChild,
+      archivedAt: "2026-04-02T12:00:00.000Z",
+    };
+    await screen.rerender(
+      <SidebarBranchHarness
+        parents={[parent]}
+        allThreads={[parent, archivedInShell]}
+        fetchThreadFamily={fetchThreadFamily}
+      />,
+    );
+
+    expect(screen.container.textContent).not.toContain("Will archive");
   });
 });

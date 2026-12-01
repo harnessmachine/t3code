@@ -175,4 +175,33 @@ describe("SidebarDateGroups and SidebarWorkingTopSection", () => {
     expect(screen.container.querySelector('[data-testid="row-old-1"]')).toBeNull();
     expect(showOlderButton?.textContent).toContain("Show older (2)");
   });
+
+  it("keeps an active older thread in the DOM when the Earlier bucket is collapsed", async () => {
+    using _storage = resetLocalStorage();
+    const nowMs = localMs(2026, 11, 10, 15);
+    const threads: FixtureThread[] = [
+      { id: "recent-earlier", title: "Recent Earlier", createdAt: localIso(2026, 11, 8, 10) },
+      { id: "old-active", title: "Old Active Thread", createdAt: localIso(2026, 10, 1, 10) },
+    ];
+
+    await using screen = await render(
+      <SidebarDateGroups
+        threads={threads}
+        nowMs={nowMs}
+        activeThreadKey="old-active"
+        renderRow={renderFixtureRow}
+      />,
+    );
+
+    const earlierToggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-date-group-toggle-earlier"]',
+    )!;
+    expect(screen.container.querySelector('[data-testid="row-recent-earlier"]')).not.toBeNull();
+    expect(screen.container.querySelector('[data-testid="row-old-active"]')).not.toBeNull();
+
+    await userEvent.click(earlierToggle);
+    expect(earlierToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.container.querySelector('[data-testid="row-recent-earlier"]')).toBeNull();
+    expect(screen.container.querySelector('[data-testid="row-old-active"]')).not.toBeNull();
+  });
 });

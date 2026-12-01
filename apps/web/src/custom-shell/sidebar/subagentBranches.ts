@@ -41,6 +41,12 @@ export interface SidebarSubagentThreadLike {
   readonly latestRun?: { readonly status?: string | null | undefined } | null | undefined;
   readonly source?: Pick<OrchestrationV2ThreadShell, "status" | "activityRunStatus"> | undefined;
   readonly remoteWorking?: boolean | undefined;
+  /** Present on cached `getThreadFamily` rows; omitted on authoritative live shell rows. */
+  readonly snapshotSequence?: number | undefined;
+}
+
+export interface BuildSubagentIndexOptions {
+  readonly removedAtByKey?: ReadonlyMap<string, number> | undefined;
 }
 
 export interface SubagentBranchNode<
@@ -56,6 +62,7 @@ export interface SubagentBranchNode<
 export function familyThreadToSubagentLike(
   environmentId: EnvironmentId,
   shell: OrchestrationV2ThreadShell,
+  snapshotSequence?: number,
 ): SidebarSubagentThreadLike {
   return {
     environmentId,
@@ -69,6 +76,7 @@ export function familyThreadToSubagentLike(
     status: shell.status,
     activityRunStatus: shell.activityRunStatus ?? null,
     source: shell,
+    ...(snapshotSequence === undefined ? {} : { snapshotSequence }),
   };
 }
 
@@ -137,19 +145,41 @@ function resolveSubagentParentKey(thread: SidebarSubagentThreadLike): string | n
 
 export function buildSubagentIndex<T extends SidebarSubagentThreadLike>(
   allThreads: ReadonlyArray<T>,
+  options: BuildSubagentIndexOptions = {},
 ): ReadonlyMap<string, ReadonlyArray<T>> {
-  const seenThreadKeys = new Set<string>();
+  const dedupedByThreadKey = new Map<string, T>();
+
+  // Deduplicate FIRST so an authoritative shell record (including deleted/archived)
+  // shadows any stale cached family copy for the same threadKey.
+  for (const thread of allThreads) {
+    const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    const existing = dedupedByThreadKey.get(threadKey);
+    if (existing === undefined) {
+      dedupedByThreadKey.set(threadKey, thread);
+      continue;
+    }
+    if (
+      existing.snapshotSequence !== undefined &&
+      (thread.snapshotSequence === undefined || thread.snapshotSequence > existing.snapshotSequence)
+    ) {
+      dedupedByThreadKey.set(threadKey, thread);
+    }
+  }
+
+  const removedAtByKey = options.removedAtByKey;
   const childrenByParentKey = new Map<string, T[]>();
 
-  for (const thread of allThreads) {
+  for (const [threadKey, thread] of dedupedByThreadKey) {
     if (thread.deletedAt !== null || thread.archivedAt !== null) {
       continue;
     }
-    const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
-    if (seenThreadKeys.has(threadKey)) {
+    if (
+      removedAtByKey !== undefined &&
+      thread.snapshotSequence !== undefined &&
+      (removedAtByKey.get(threadKey) ?? -1) > thread.snapshotSequence
+    ) {
       continue;
     }
-    seenThreadKeys.add(threadKey);
 
     const parentKey = resolveSubagentParentKey(thread);
     if (parentKey === null || parentKey === threadKey) {

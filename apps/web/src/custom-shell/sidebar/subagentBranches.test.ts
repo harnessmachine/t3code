@@ -190,4 +190,60 @@ describe("subagentBranches", () => {
     expect(tree[0]!.depth).toBe(1);
     expect(tree[0]!.children.map((node) => node.thread.id)).toEqual(["c"]);
   });
+
+  it("never resurrects an archived or deleted shell subagent from a stale cached family copy", () => {
+    const parent = makeThread({ id: "parent" });
+    const archivedInShell = makeThread({
+      id: "sub-archived",
+      lineage: { parentThreadId: ThreadId.make("parent"), relationshipToParent: "subagent" },
+      archivedAt: "2026-04-01T12:00:00.000Z",
+    });
+    const staleCachedActive = makeThread({
+      id: "sub-archived",
+      lineage: { parentThreadId: ThreadId.make("parent"), relationshipToParent: "subagent" },
+      archivedAt: null,
+      deletedAt: null,
+      snapshotSequence: 5,
+    });
+    const deletedInShell = makeThread({
+      id: "sub-deleted",
+      lineage: { parentThreadId: ThreadId.make("parent"), relationshipToParent: "subagent" },
+      deletedAt: "2026-04-01T12:05:00.000Z",
+    });
+    const staleCachedDeleted = makeThread({
+      id: "sub-deleted",
+      lineage: { parentThreadId: ThreadId.make("parent"), relationshipToParent: "subagent" },
+      deletedAt: null,
+      snapshotSequence: 5,
+    });
+    const removedCached = makeThread({
+      id: "sub-removed",
+      lineage: { parentThreadId: ThreadId.make("parent"), relationshipToParent: "subagent" },
+      snapshotSequence: 5,
+    });
+
+    // Shell before cached family
+    const indexShellFirst = buildSubagentIndex(
+      [
+        parent,
+        archivedInShell,
+        deletedInShell,
+        staleCachedActive,
+        staleCachedDeleted,
+        removedCached,
+      ],
+      { removedAtByKey: new Map([[threadKeyOf("sub-removed"), 8]]) },
+    );
+    expect(indexShellFirst.get(threadKeyOf("parent"))).toBeUndefined();
+
+    // Even if cached family appears before shell, authoritative shell still wins
+    const indexCacheFirst = buildSubagentIndex([
+      parent,
+      staleCachedActive,
+      staleCachedDeleted,
+      archivedInShell,
+      deletedInShell,
+    ]);
+    expect(indexCacheFirst.get(threadKeyOf("parent"))).toBeUndefined();
+  });
 });

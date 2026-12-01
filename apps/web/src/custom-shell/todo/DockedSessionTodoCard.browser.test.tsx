@@ -193,3 +193,52 @@ it("supports dots, drive, and orbit LoaderGrid variants and reduced-motion CSS",
   expect(loaderGridCss).toContain("prefers-reduced-motion: reduce");
   expect(loaderGridCss).toContain("t3-custom-pixel-on");
 });
+
+it("keeps keyboard focus on the same toggle button element across collapse and expand", async () => {
+  await using screen = await render(
+    <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-focus-stability" />,
+    { router: false },
+  );
+
+  const toggleButton = screen.getByRole("button", {
+    name: "Collapse tasks, 1 of 3 completed",
+  });
+  const buttonEl = toggleButton.element() as HTMLButtonElement;
+  buttonEl.focus();
+  expect(document.activeElement).toBe(buttonEl);
+
+  await toggleButton.click();
+  expect(document.activeElement).toBe(buttonEl);
+  expect(buttonEl.getAttribute("aria-expanded")).toBe("false");
+
+  const expandButton = screen.getByRole("button", {
+    name: "Expand tasks, 1 of 3 completed",
+  });
+  expect(expandButton.element()).toBe(buttonEl);
+  await expandButton.click();
+  expect(document.activeElement).toBe(buttonEl);
+  expect(buttonEl.getAttribute("aria-expanded")).toBe("true");
+});
+
+it("grows the parent composer stack container height when the docked todo card appears", async () => {
+  await using screen = await render(
+    <div data-chat-composer-stack="true" style={{ width: "420px" }}>
+      <DockedSessionTodoCard plan={null} threadKey="thread-composer-height" />
+      <div style={{ height: "64px" }}>Composer body</div>
+    </div>,
+    { router: false },
+  );
+
+  const stackEl = screen.container.querySelector<HTMLElement>("[data-chat-composer-stack='true']")!;
+  const heightWithoutCard = stackEl.getBoundingClientRect().height;
+
+  await screen.rerender(
+    <div data-chat-composer-stack="true" style={{ width: "420px" }}>
+      <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-composer-height" />
+      <div style={{ height: "64px" }}>Composer body</div>
+    </div>,
+  );
+
+  const heightWithCard = stackEl.getBoundingClientRect().height;
+  expect(heightWithCard).toBeGreaterThan(heightWithoutCard);
+});

@@ -1,0 +1,785 @@
+#!/usr/bin/env node
+// @effect-diagnostics nodeBuiltinImport:off -- Serves apps/web/dist and proxies HTTP/WebSocket upgrades over Node HTTP/TCP sockets.
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodeNet from "node:net";
+import type * as NodeStream from "node:stream";
+
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
+import { DEV_PROXIED_PATH_PREFIXES, isDevProxiedPath } from "@t3tools/shared/devProxy";
+import * as Console from "effect/Console";
+import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import { Command, Flag } from "effect/cli";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+
+export const DEFAULT_HOST = "127.0.0.1";
+export const DEFAULT_PORT = 4173;
+export const DEFAULT_BACKEND = "http://127.0.0.1:3773";
+export const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
+export const MAX_TCP_PORT = 65_535;
+export const DEFAULT_APP_BIN = "/Applications/T3 Code (Beta).app/Contents/MacOS/T3 Code (Beta)";
+
+const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+const MIME_TYPES: Readonly<Record<string, string>> = {
+  ".css": "text/css; charset=utf-8",
+  ".gif": "image/gif",
+  ".html": "text/html; charset=utf-8",
+  ".ico": "image/x-icon",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".otf": "font/otf",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".webp": "image/webp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".xml": "application/xml; charset=utf-8",
+};
+
+export class InvalidBackendUrlError extends Schema.TaggedError<InvalidBackendUrlError>()(
+  "InvalidBackendUrlError",
+  {
+    rawUrl: Schema.String,
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Invalid --backend URL "${this.rawUrl}": ${this.reason}`;
+  }
+}
+
+export class DesktopBackendPortError extends Schema.TaggedError<DesktopBackendPortError>()(
+  "DesktopBackendPortError",
+  {
+    reason: Schema.String,
+  },
+) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+export class LauncherError extends Schema.TaggedError<LauncherError>()("LauncherError", {
+  reason: Schema.String,
+}) {
+  override get message(): string {
+    return this.reason;
+  }
+}
+
+export const parseLoopbackHttpBackendUrl = Effect.fn("t3Custom.parseLoopbackHttpBackendUrl")(
+  function* (rawUrl: string): Effect.fn.Return<URL, InvalidBackendUrlError> {
+    const trimmed = rawUrl.trim();
+    if (trimmed.length === 0) {
+      return yield* new InvalidBackendUrlError({
+        rawUrl,
+        reason: "URL must not be empty.",
+      });
+    }
+
+    const parsed = yield* Effect.try({
+      try: () => new URL(trimmed),
+      catch: () =>
+        new InvalidBackendUrlError({
+          rawUrl,
+          reason: "must be a valid http:// loopback URL (for example http://127.0.0.1:3773).",
+        }),
+    });
+
+    if (parsed.protocol !== "http:") {
+      return yield* new InvalidBackendUrlError({
+        rawUrl,
+        reason: `only plain http:// loopback backends are supported (got "${parsed.protocol}"); refusing non-HTTP protocol to avoid raw TCP without TLS.`,
+      });
+    }
+
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return yield* new InvalidBackendUrlError({
+        rawUrl,
+        reason: "embedded credentials are not allowed in --backend URL.",
+      });
+    }
+
+    if (!LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) {
+      return yield* new InvalidBackendUrlError({
+        rawUrl,
+        reason: `host "${parsed.hostname}" is not loopback; only 127.0.0.1, localhost, and [::1] are allowed.`,
+      });
+    }
+
+    return parsed;
+  },
+);
+
+const isPortAvailableForDesktop = Effect.fn("t3Custom.isPortAvailableForDesktop")(function* (
+  port: number,
+) {
+  const net = yield* NetService.NetService;
+  for (const host of DESKTOP_BACKEND_PORT_PROBE_HOSTS) {
+    if (!(yield* net.canListenOnHost(port, host))) {
+      return false;
+    }
+  }
+  return true;
+});
+
+function parsePortString(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number(trimmed);
+  return Number.isInteger(value) && value >= 1 && value <= MAX_TCP_PORT ? value : null;
+}
+
+/**
+ * DesktopApp.ts:233 requires `T3CODE_PORT` whenever `VITE_DEV_SERVER_URL` is set.
+ * Resolve an explicit `--backend-port` / `T3CODE_PORT` (verifying it is free) or
+ * scan sequentially from 3773 across the same probe hosts as DesktopApp.ts.
+ */
+export const resolveDesktopBackendPort = Effect.fn("t3Custom.resolveDesktopBackendPort")(
+  function* (input: {
+    readonly configuredPort?: number | undefined;
+    readonly envPort?: string | undefined;
+    readonly startPort?: number | undefined;
+  }): Effect.fn.Return<
+    { readonly port: number; readonly selectedByScan: boolean },
+    DesktopBackendPortError,
+    NetService.NetService
+  > {
+    if (input.configuredPort !== undefined) {
+      if (
+        !Number.isInteger(input.configuredPort) ||
+        input.configuredPort < 1 ||
+        input.configuredPort > MAX_TCP_PORT
+      ) {
+        return yield* new DesktopBackendPortError({
+          reason: `Invalid --backend-port value: ${String(input.configuredPort)} (expected integer 1..${MAX_TCP_PORT}).`,
+        });
+      }
+      if (!(yield* isPortAvailableForDesktop(input.configuredPort))) {
+        return yield* new DesktopBackendPortError({
+          reason: `Configured backend port ${input.configuredPort} is already in use. Pass another --backend-port <port> or use --serve-only against the running Desktop server.`,
+        });
+      }
+      return { port: input.configuredPort, selectedByScan: false } as const;
+    }
+
+    const trimmedEnv = input.envPort?.trim();
+    if (trimmedEnv !== undefined && trimmedEnv.length > 0) {
+      const parsedEnvPort = parsePortString(trimmedEnv);
+      if (parsedEnvPort === null) {
+        return yield* new DesktopBackendPortError({
+          reason: `Invalid T3CODE_PORT environment value "${trimmedEnv}" (expected integer 1..${MAX_TCP_PORT}).`,
+        });
+      }
+      if (!(yield* isPortAvailableForDesktop(parsedEnvPort))) {
+        return yield* new DesktopBackendPortError({
+          reason: `T3CODE_PORT=${parsedEnvPort} is already in use. Pass --backend-port <port> with a free port or use --serve-only against the running Desktop server.`,
+        });
+      }
+      return { port: parsedEnvPort, selectedByScan: false } as const;
+    }
+
+    const startPort = input.startPort ?? DEFAULT_DESKTOP_BACKEND_PORT;
+    for (let port = startPort; port <= MAX_TCP_PORT; port += 1) {
+      if (yield* isPortAvailableForDesktop(port)) {
+        return { port, selectedByScan: true } as const;
+      }
+    }
+
+    return yield* new DesktopBackendPortError({
+      reason: `No free desktop backend port available between ${startPort} and ${MAX_TCP_PORT}.`,
+    });
+  },
+);
+
+function getMimeType(path: Path.Path, filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] ?? "application/octet-stream";
+}
+
+function safeResolveDistFile(path: Path.Path, distDir: string, pathname: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+  const relative = decoded.replace(/^\/+/, "");
+  const resolved = path.resolve(distDir, relative);
+  if (resolved !== distDir && !resolved.startsWith(`${distDir}${path.sep}`)) {
+    return null;
+  }
+  return resolved;
+}
+
+function normalizeConnectHostname(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, "");
+}
+
+function proxyHttpRequest(
+  req: NodeHttp.IncomingMessage,
+  res: NodeHttp.ServerResponse,
+  backendUrl: URL,
+): void {
+  const connectHost = normalizeConnectHostname(backendUrl.hostname);
+  const port = Number(backendUrl.port || 80);
+  let upstreamResRef: NodeHttp.IncomingMessage | null = null;
+  let cleanedUp = false;
+
+  const destroyUpstream = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    upstream.destroy();
+    upstreamResRef?.destroy();
+  };
+
+  const upstream = NodeHttp.request(
+    {
+      protocol: "http:",
+      hostname: connectHost,
+      port,
+      method: req.method,
+      path: req.url,
+      headers: { ...req.headers },
+    },
+    (upstreamRes) => {
+      upstreamResRef = upstreamRes;
+      upstreamRes.on("error", () => {
+        if (!res.destroyed) res.destroy();
+        destroyUpstream();
+      });
+      upstreamRes.on("aborted", () => {
+        if (!res.destroyed) res.destroy();
+        destroyUpstream();
+      });
+      res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+      upstreamRes.pipe(res);
+    },
+  );
+
+  req.on("aborted", destroyUpstream);
+  req.on("error", destroyUpstream);
+  res.on("error", destroyUpstream);
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      destroyUpstream();
+    }
+  });
+
+  upstream.on("error", (error) => {
+    cleanedUp = true;
+    if (!res.headersSent) {
+      res.writeHead(502, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+    }
+    if (!res.writableEnded) {
+      res.end(
+        `[t3-custom] Could not reach backend at ${backendUrl.origin} (${error.message}).\n` +
+          `Start T3 Code on ${backendUrl.origin} or pass --backend <url>.`,
+      );
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+    if (!req.destroyed) {
+      req.destroy();
+    }
+  });
+
+  req.pipe(upstream);
+}
+
+function proxyWebSocketUpgrade(
+  req: NodeHttp.IncomingMessage,
+  clientSocket: NodeStream.Duplex,
+  head: Buffer,
+  backendUrl: URL,
+): void {
+  const connectHost = normalizeConnectHostname(backendUrl.hostname);
+  const port = Number(backendUrl.port || 80);
+  const upstreamSocket = NodeNet.connect(port, connectHost, () => {
+    const rawHeaders: Array<string> = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      rawHeaders.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+    }
+    const requestHead = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`;
+    upstreamSocket.write(requestHead);
+    if (head.length > 0) {
+      upstreamSocket.write(head);
+    }
+    upstreamSocket.pipe(clientSocket);
+    clientSocket.pipe(upstreamSocket);
+  });
+
+  let closed = false;
+  const destroyBoth = () => {
+    if (closed) return;
+    closed = true;
+    if (!clientSocket.destroyed) clientSocket.destroy();
+    if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+  };
+
+  upstreamSocket.on("error", () => {
+    if (!clientSocket.destroyed && clientSocket.writable) {
+      clientSocket.write("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n");
+    }
+    destroyBoth();
+  });
+  upstreamSocket.on("close", destroyBoth);
+  upstreamSocket.on("end", () => {
+    if (!clientSocket.destroyed) clientSocket.end();
+  });
+
+  clientSocket.on("error", destroyBoth);
+  clientSocket.on("close", destroyBoth);
+  clientSocket.on("end", () => {
+    if (!upstreamSocket.destroyed) upstreamSocket.end();
+  });
+}
+
+function serveFile(
+  path: Path.Path,
+  req: NodeHttp.IncomingMessage,
+  res: NodeHttp.ServerResponse,
+  filePath: string,
+  statusCode = 200,
+): void {
+  const stat = NodeFS.statSync(filePath);
+  res.writeHead(statusCode, {
+    "Content-Type": getMimeType(path, filePath),
+    "Content-Length": stat.size,
+    "Cache-Control": "no-cache",
+  });
+  if (req.method === "HEAD") {
+    res.end();
+    return;
+  }
+  const stream = NodeFS.createReadStream(filePath);
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+    }
+    if (!res.writableEnded) {
+      res.end("Internal Server Error");
+    }
+  });
+  res.on("close", () => {
+    stream.destroy();
+  });
+  stream.pipe(res);
+}
+
+export function createStaticServer(
+  path: Path.Path,
+  distDir: string,
+  proxyTarget: URL | null,
+): NodeHttp.Server {
+  const indexHtmlPath = path.join(distDir, "index.html");
+  const server = NodeHttp.createServer((req, res) => {
+    const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    const pathname = requestUrl.pathname;
+
+    if (proxyTarget && isDevProxiedPath(pathname)) {
+      proxyHttpRequest(req, res, proxyTarget);
+      return;
+    }
+
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+      res.end("Method Not Allowed");
+      return;
+    }
+
+    const candidate = safeResolveDistFile(path, distDir, pathname);
+    if (candidate === null) {
+      res.writeHead(400, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+      res.end("Bad Request");
+      return;
+    }
+
+    if (NodeFS.existsSync(candidate)) {
+      const stat = NodeFS.statSync(candidate);
+      if (stat.isFile()) {
+        serveFile(path, req, res, candidate, 200);
+        return;
+      }
+      const nestedIndex = path.join(candidate, "index.html");
+      if (stat.isDirectory() && NodeFS.existsSync(nestedIndex)) {
+        serveFile(path, req, res, nestedIndex, 200);
+        return;
+      }
+    }
+
+    if (pathname.startsWith("/assets/")) {
+      res.writeHead(404, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-cache",
+      });
+      res.end("Not Found");
+      return;
+    }
+
+    serveFile(path, req, res, indexHtmlPath, 200);
+  });
+
+  const activeUpgradeSockets = new Set<NodeStream.Duplex>();
+  if (proxyTarget) {
+    server.on("upgrade", (req, socket, head) => {
+      const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (isDevProxiedPath(requestUrl.pathname)) {
+        activeUpgradeSockets.add(socket);
+        socket.once("close", () => {
+          activeUpgradeSockets.delete(socket);
+        });
+        proxyWebSocketUpgrade(req, socket, head, proxyTarget);
+      } else {
+        socket.destroy();
+      }
+    });
+  }
+
+  server.on("close", () => {
+    for (const socket of activeUpgradeSockets) {
+      if (!socket.destroyed) socket.destroy();
+    }
+    activeUpgradeSockets.clear();
+  });
+
+  return server;
+}
+
+export const startStaticServer = Effect.fn("t3Custom.startStaticServer")(function* (input: {
+  readonly distDir: string;
+  readonly host: string;
+  readonly port: number;
+  readonly proxyTarget: URL | null;
+}) {
+  const path = yield* Path.Path;
+  return yield* Effect.acquireRelease(
+    Effect.callback<
+      { readonly server: NodeHttp.Server; readonly port: number; readonly url: string },
+      LauncherError
+    >((resume) => {
+      const server = createStaticServer(path, input.distDir, input.proxyTarget);
+      const onError = (error: Error) => {
+        resume(
+          Effect.fail(
+            new LauncherError({
+              reason: `Failed to listen on ${input.host}:${input.port}: ${error.message}`,
+            }),
+          ),
+        );
+      };
+      server.once("error", onError);
+      server.listen(input.port, input.host, () => {
+        server.off("error", onError);
+        const address = server.address();
+        const boundPort =
+          typeof address === "object" && address !== null ? address.port : input.port;
+        const displayHost = input.host.includes(":") ? `[${input.host}]` : input.host;
+        resume(
+          Effect.succeed({
+            server,
+            port: boundPort,
+            url: `http://${displayHost}:${boundPort}`,
+          }),
+        );
+      });
+    }),
+    ({ server }) =>
+      Effect.callback<void>((resume) => {
+        server.closeAllConnections();
+        server.close(() => resume(Effect.void));
+      }),
+  );
+});
+
+const resolveVpExecutable = Effect.fn("t3Custom.resolveVpExecutable")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const home = yield* HostProcess.HomeDirectory;
+  const candidates = [
+    path.join(home, ".local", "share", "vite-plus", "bin", "vp"),
+    path.join(home, ".vite-plus", "bin", "vp"),
+  ];
+  for (const candidate of candidates) {
+    if (yield* fs.exists(candidate)) {
+      return candidate;
+    }
+  }
+  return "vp";
+});
+
+const runWebBuild = Effect.fn("t3Custom.runWebBuild")(function* (repoRoot: string) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const vpBin = yield* resolveVpExecutable();
+  yield* Console.log(`[t3-custom] Building @t3tools/web via ${vpBin}...`);
+  const child = yield* spawner.spawn(
+    ChildProcess.make(vpBin, ["run", "--filter", "@t3tools/web", "build"], {
+      cwd: repoRoot,
+      stdout: "inherit",
+      stderr: "inherit",
+      killSignal: "SIGTERM",
+      forceKillAfter: "3000 millis",
+    }),
+  );
+  const exitCode = Number(yield* child.exitCode);
+  if (exitCode !== 0) {
+    return yield* new LauncherError({
+      reason: `@t3tools/web build failed with exit code ${exitCode}.`,
+    });
+  }
+}, Effect.scoped);
+
+export const runDesktopChild = Effect.fn("t3Custom.runDesktopChild")(function* (input: {
+  readonly appBin: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly forceKillAfter?: Duration.Input | undefined;
+}) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const child = yield* spawner.spawn(
+    ChildProcess.make(input.appBin, [], {
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+      env: input.env,
+      extendEnv: false,
+      killSignal: "SIGTERM",
+      forceKillAfter: input.forceKillAfter ?? "5000 millis",
+    }),
+  );
+  return Number(yield* child.exitCode);
+}, Effect.scoped);
+
+export interface RunCustomLauncherInput {
+  readonly desktop: boolean;
+  readonly serveOnly: boolean;
+  readonly build: boolean;
+  readonly host: string;
+  readonly port: number;
+  readonly backend: string;
+  readonly backendPort: number | undefined;
+  readonly noProxy: boolean;
+  readonly t3Home: string | undefined;
+  readonly appBin: string;
+  readonly distDir?: string | undefined;
+  readonly forceKillAfter?: Duration.Input | undefined;
+}
+
+export const runCustomLauncher = Effect.fn("t3Custom.runCustomLauncher")(function* (
+  input: RunCustomLauncherInput,
+) {
+  if (input.desktop && input.serveOnly) {
+    return yield* new LauncherError({
+      reason: "Cannot combine --desktop and --serve-only. Choose one mode.",
+    });
+  }
+
+  const mode = input.serveOnly ? "serve-only" : "desktop";
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const env = yield* HostProcess.Environment;
+  const home = yield* HostProcess.HomeDirectory;
+  const repoRoot = yield* path.fromFileUrl(new URL("..", import.meta.url));
+  const distDir = input.distDir ?? path.join(repoRoot, "apps", "web", "dist");
+
+  // Validate --backend BEFORE binding the server socket.
+  const proxyTarget =
+    mode === "serve-only" && !input.noProxy
+      ? yield* parseLoopbackHttpBackendUrl(input.backend)
+      : null;
+
+  if (input.build) {
+    yield* runWebBuild(repoRoot);
+  }
+
+  const indexHtmlPath = path.join(distDir, "index.html");
+  if (!(yield* fs.exists(indexHtmlPath))) {
+    return yield* new LauncherError({
+      reason: `Missing ${indexHtmlPath}. Run with --build or run "vp run --filter @t3tools/web build" first.`,
+    });
+  }
+
+  if (mode === "serve-only") {
+    const server = yield* startStaticServer({
+      distDir,
+      host: input.host,
+      port: input.port,
+      proxyTarget,
+    });
+    yield* Console.log(
+      `[t3-custom] Mode: --serve-only (recommended for daily use with official Desktop)`,
+    );
+    yield* Console.log(`[t3-custom] Serving ${distDir} at ${server.url}`);
+    if (proxyTarget !== null) {
+      yield* Console.log(
+        `[t3-custom] Proxying ${DEV_PROXIED_PATH_PREFIXES.join(", ")} -> ${proxyTarget.origin}`,
+      );
+      yield* Console.log(
+        `[t3-custom] Open ${server.url} in your browser while T3 Code (Beta).app runs normally (keeps auto-updates, Apple signature, passkeys, and T3 Connect).`,
+      );
+    } else {
+      yield* Console.log(
+        `[t3-custom] Proxy disabled (--no-proxy). Open ${server.url} in your browser.`,
+      );
+    }
+    yield* Console.log("[t3-custom] Press Ctrl+C to stop.");
+    return yield* Effect.never;
+  }
+
+  const resolvedT3Home = input.t3Home?.trim() || env.T3CODE_HOME?.trim() || path.join(home, ".t3");
+  const stateDbPath = path.join(resolvedT3Home, "userdata", "statev2.sqlite");
+  if (!(yield* fs.exists(stateDbPath))) {
+    return yield* new LauncherError({
+      reason: `Expected T3 Code state database at ${stateDbPath}. Pass --t3-home <dir> if your state lives elsewhere.`,
+    });
+  }
+  if (!(yield* fs.exists(input.appBin))) {
+    return yield* new LauncherError({
+      reason: `T3 Code Desktop binary not found at ${input.appBin}. Pass --app <path> to override.`,
+    });
+  }
+
+  const backendPortSelection = yield* resolveDesktopBackendPort({
+    configuredPort: input.backendPort,
+    envPort: env.T3CODE_PORT,
+  });
+
+  const server = yield* startStaticServer({
+    distDir,
+    host: input.host,
+    port: input.port,
+    proxyTarget: null,
+  });
+
+  yield* Console.log(`[t3-custom] Serving ${distDir} at ${server.url}`);
+  yield* Console.log(`[t3-custom] Launching Desktop: ${input.appBin}`);
+  yield* Console.log(`[t3-custom] T3CODE_HOME=${resolvedT3Home}`);
+  yield* Console.log(
+    `[t3-custom] T3CODE_PORT=${backendPortSelection.port}${backendPortSelection.selectedByScan ? " (auto-selected free port)" : ""}`,
+  );
+  yield* Console.log(`[t3-custom] VITE_DEV_SERVER_URL=${server.url}`);
+  yield* Console.log(
+    "[t3-custom] Warning: official auto-updates are disabled while VITE_DEV_SERVER_URL is set; open T3 Code (Beta).app normally from time to time to receive updates, or use --serve-only.",
+  );
+
+  const exitCode = yield* runDesktopChild({
+    appBin: input.appBin,
+    env: {
+      ...env,
+      T3CODE_HOME: resolvedT3Home,
+      T3CODE_PORT: String(backendPortSelection.port),
+      VITE_DEV_SERVER_URL: server.url,
+    },
+    forceKillAfter: input.forceKillAfter,
+  });
+
+  if (exitCode !== 0) {
+    return yield* new LauncherError({
+      reason: `Desktop process exited with code ${exitCode}.`,
+    });
+  }
+}, Effect.scoped);
+
+const PortSchema = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_TCP_PORT }));
+
+const command = Command.make(
+  "t3-custom",
+  {
+    desktop: Flag.Boolean("desktop").pipe(
+      Flag.withDescription(
+        "Serve apps/web/dist and launch T3 Code Desktop with VITE_DEV_SERVER_URL and T3CODE_PORT (default).",
+      ),
+      Flag.withDefault(false),
+    ),
+    serveOnly: Flag.Boolean("serve-only").pipe(
+      Flag.withAlias("web"),
+      Flag.withDescription(
+        "Serve apps/web/dist at http://127.0.0.1:4173 proxied to the normally running official Desktop backend (keeps 100% auto-updates, Apple signature, passkeys, and T3 Connect).",
+      ),
+      Flag.withDefault(false),
+    ),
+    build: Flag.Boolean("build").pipe(
+      Flag.withDescription("Rebuild @t3tools/web before starting."),
+      Flag.withDefault(false),
+    ),
+    host: Flag.String("host").pipe(
+      Flag.withDescription(`Bind address for the static server (default: ${DEFAULT_HOST}).`),
+      Flag.withDefault(DEFAULT_HOST),
+    ),
+    port: Flag.Int("port").pipe(
+      Flag.withSchema(PortSchema),
+      Flag.withDescription(`Port for the static server (default: ${DEFAULT_PORT}).`),
+      Flag.withDefault(DEFAULT_PORT),
+    ),
+    backend: Flag.String("backend").pipe(
+      Flag.withDescription(
+        `Loopback http:// backend URL to proxy API/WS requests in --serve-only mode (default: ${DEFAULT_BACKEND}).`,
+      ),
+      Flag.withDefault(DEFAULT_BACKEND),
+    ),
+    backendPort: Flag.Int("backend-port").pipe(
+      Flag.withSchema(PortSchema),
+      Flag.withDescription(
+        "Explicit T3CODE_PORT for --desktop mode (falls back to $T3CODE_PORT or scans from 3773).",
+      ),
+      Flag.optional,
+      Flag.map(Option.getOrUndefined),
+    ),
+    noProxy: Flag.Boolean("no-proxy").pipe(
+      Flag.withDescription("Disable API/WS proxying in --serve-only mode."),
+      Flag.withDefault(false),
+    ),
+    t3Home: Flag.String("t3-home").pipe(
+      Flag.withDescription(
+        "T3CODE_HOME directory for --desktop mode (default: $T3CODE_HOME or ~/.t3).",
+      ),
+      Flag.optional,
+      Flag.map(Option.getOrUndefined),
+    ),
+    appBin: Flag.String("app").pipe(
+      Flag.withDescription(`Path to T3 Code Desktop binary (default: ${DEFAULT_APP_BIN}).`),
+      Flag.withDefault(DEFAULT_APP_BIN),
+    ),
+  },
+  runCustomLauncher,
+).pipe(
+  Command.withDescription(
+    "Serve the custom-shell build of apps/web/dist (--serve-only over official Desktop, or --desktop with T3CODE_PORT).",
+  ),
+);
+
+if (import.meta.main) {
+  Command.run(command, { version: "0.0.0" }).pipe(
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NetService.layer)),
+    NodeRuntime.runMain,
+  );
+}

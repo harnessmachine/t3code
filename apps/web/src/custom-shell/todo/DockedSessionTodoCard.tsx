@@ -3,6 +3,7 @@ import { ChevronDownIcon, CircleCheckIcon, CircleIcon } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { useState } from "react";
 
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../../components/ui/tooltip";
 import { cn } from "../../lib/utils";
 import type { findLatestTaskList } from "../../session-logic";
 import { LoaderGrid } from "./LoaderGrid";
@@ -80,8 +81,8 @@ export function DockedSessionTodoCard({
       data-expanded={expanded ? "true" : "false"}
       className="mb-2 rounded-xl border border-border/70 bg-card/90 px-3 py-2 text-xs shadow-xs backdrop-blur-sm"
     >
-      {expanded ? (
-        <div className="flex items-start gap-2">
+      <div className={cn("flex gap-2", expanded ? "items-start" : "items-center")}>
+        {expanded ? (
           <ul
             data-docked-todo-list="true"
             className="flex max-h-44 min-w-0 flex-1 flex-col gap-1.5 overflow-y-auto"
@@ -98,70 +99,91 @@ export function DockedSessionTodoCard({
                 >
                   <StepStatusIcon status={step.status} />
                 </span>
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate",
-                    step.status === "running"
-                      ? "font-medium text-foreground"
-                      : step.status === "completed"
-                        ? "text-muted-foreground/60"
-                        : "text-foreground/85",
-                  )}
-                >
-                  <span className="sr-only">{m(STATUS_LABEL[step.status])}: </span>
-                  {step.text}
-                </span>
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        className={cn(
+                          "min-w-0 flex-1 truncate",
+                          step.status === "running"
+                            ? "font-medium text-foreground"
+                            : step.status === "completed"
+                              ? "text-muted-foreground/60"
+                              : "text-foreground/85",
+                        )}
+                      />
+                    }
+                  >
+                    <span className="sr-only">{m(STATUS_LABEL[step.status])}: </span>
+                    {step.text}
+                  </TooltipTrigger>
+                  <TooltipPopup side="top" align="start">
+                    {step.text}
+                  </TooltipPopup>
+                </Tooltip>
               </li>
             ))}
           </ul>
-          <button
-            type="button"
-            aria-expanded={true}
-            aria-label={gt("Collapse tasks, {done} of {total} completed", {
-              done,
-              total,
-            })}
-            onClick={toggleExpanded}
-            className="inline-flex h-4 shrink-0 cursor-pointer items-center gap-1 rounded px-1 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
-          >
-            {count}
-            <ChevronDownIcon aria-hidden="true" className="size-3 shrink-0" />
-          </button>
-        </div>
-      ) : (
+        ) : null}
         <button
           type="button"
-          aria-expanded={false}
-          aria-label={gt("Expand tasks, {done} of {total} completed", {
-            done,
-            total,
-          })}
+          aria-expanded={expanded}
+          aria-label={
+            expanded
+              ? gt("Collapse tasks, {done} of {total} completed", { done, total })
+              : gt("Expand tasks, {done} of {total} completed", { done, total })
+          }
           onClick={toggleExpanded}
-          className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded text-left leading-4 focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none"
+          className={cn(
+            "cursor-pointer rounded focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset focus-visible:outline-none",
+            expanded
+              ? "inline-flex h-4 shrink-0 items-center gap-1 px-1 text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+              : "flex w-full min-w-0 items-center gap-2 text-left leading-4",
+          )}
         >
-          <span aria-hidden="true" className="flex size-4 shrink-0 items-center justify-center">
-            <StepStatusIcon status={current?.status ?? "completed"} />
-          </span>
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate",
-              current?.status === "running"
-                ? "font-medium text-foreground"
-                : current
-                  ? "text-foreground/85"
-                  : "text-muted-foreground/60",
-            )}
-          >
-            {current ? <span className="sr-only">{m(STATUS_LABEL[current.status])}: </span> : null}
-            {current?.text ?? gt("All done")}
-          </span>
+          {!expanded ? (
+            <>
+              <span aria-hidden="true" className="flex size-4 shrink-0 items-center justify-center">
+                <StepStatusIcon status={current?.status ?? "completed"} />
+              </span>
+              {current ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        className={cn(
+                          "min-w-0 flex-1 truncate",
+                          current.status === "running"
+                            ? "font-medium text-foreground"
+                            : "text-foreground/85",
+                        )}
+                      />
+                    }
+                  >
+                    <span className="sr-only">{m(STATUS_LABEL[current.status])}: </span>
+                    {current.text}
+                  </TooltipTrigger>
+                  <TooltipPopup side="top" align="start">
+                    {current.text}
+                  </TooltipPopup>
+                </Tooltip>
+              ) : (
+                <span className="min-w-0 flex-1 truncate text-muted-foreground/60">
+                  {gt("All done")}
+                </span>
+              )}
+            </>
+          ) : null}
           {count}
           <ChevronDownIcon
             aria-hidden="true"
-            className="size-3 shrink-0 -rotate-90 text-muted-foreground"
+            className={cn(
+              "size-3 shrink-0 transition-transform",
+              !expanded && "-rotate-90 text-muted-foreground",
+            )}
           />
         </button>
-      )}
+      </div>
     </section>
   );
 }

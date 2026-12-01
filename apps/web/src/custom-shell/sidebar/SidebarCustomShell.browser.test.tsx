@@ -30,6 +30,7 @@ import { useNowMinute } from "../../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
 import { useRightPanelStore } from "../../rightPanelStore";
+import { useThreadSelectionStore } from "../../threadSelectionStore";
 import {
   useDelegatedUnderParent,
   useProjects,
@@ -327,5 +328,93 @@ describe("Sidebar custom-shell integration", () => {
     const rightPanel = useRightPanelStore.getState().byThreadKey[scopedThreadKey(mainRef)];
     expect(rightPanel?.isOpen).toBe(true);
     expect(rightPanel?.activeSurfaceId).toBe(`thread:${subagentThread.id}`);
+  });
+
+  it("excludes hidden older threads from Shift-click range selection in date-grouped mode", async () => {
+    using stack = new DisposableStack();
+    stack.defer(() => useThreadSelectionStore.getState().clearSelection());
+
+    const todayThread = makeShell("thread-today", "Today Visible", "2026-12-01T14:00:00.000Z");
+    const earlierThread = makeShell(
+      "thread-earlier",
+      "Earlier Visible",
+      "2026-11-29T12:00:00.000Z",
+    );
+    // Older than 4 days: hidden behind Show older (1), even if updatedAt were newer.
+    const hiddenOldThread = makeShell(
+      "thread-hidden-old",
+      "Hidden Old",
+      "2026-11-20T12:00:00.000Z",
+      {
+        updatedAt: "2026-12-01T13:30:00.000Z",
+      },
+    );
+
+    setupSidebarEnvironment(stack, [todayThread, hiddenOldThread, earlierThread], todayThread.id);
+
+    const router = makeTestRouter(`/${ENV_ID}/${todayThread.id}`);
+    await router.load();
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    const todayKey = scopedThreadKey(scopeThreadRef(ENV_ID, todayThread.id));
+    const earlierKey = scopedThreadKey(scopeThreadRef(ENV_ID, earlierThread.id));
+    const hiddenOldKey = scopedThreadKey(scopeThreadRef(ENV_ID, hiddenOldThread.id));
+
+    expect(
+      screen.container.querySelector(`[data-sidebar-row="${CSS.escape(hiddenOldKey)}"]`),
+    ).toBeNull();
+
+    const earlierRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${CSS.escape(earlierKey)}"]`,
+    )!;
+    expect(earlierRow).not.toBeNull();
+
+    earlierRow.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true }),
+    );
+
+    const selected = useThreadSelectionStore.getState().selectedThreadKeys;
+    expect(selected.has(todayKey)).toBe(true);
+    expect(selected.has(earlierKey)).toBe(true);
+    expect(selected.has(hiddenOldKey)).toBe(false);
+    expect(selected.size).toBe(2);
+  });
+
+  it("navigates with ArrowDown from working-top-header into Working rows inside sidebarTree", async () => {
+    using stack = new DisposableStack();
+    const workingThread = makeShell("thread-work-kbd", "Working Kbd", "2026-12-01T14:00:00.000Z", {
+      runtime: {
+        status: "running",
+        providerName: "codex",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        updatedAt: "2026-12-01T14:00:00.000Z",
+        activeRunId: null,
+        lastError: null,
+      },
+    });
+    const todayThread = makeShell("thread-today-kbd", "Today Kbd", "2026-12-01T13:00:00.000Z");
+
+    setupSidebarEnvironment(stack, [workingThread, todayThread], todayThread.id);
+
+    const router = makeTestRouter(`/${ENV_ID}/${todayThread.id}`);
+    await router.load();
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    const workingHeader = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-row="working-top-header"]',
+    )!;
+    const workingKey = scopedThreadKey(scopeThreadRef(ENV_ID, workingThread.id));
+    const workingRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${CSS.escape(workingKey)}"]`,
+    )!;
+
+    expect(workingHeader).not.toBeNull();
+    expect(workingRow).not.toBeNull();
+
+    workingHeader.focus();
+    expect(document.activeElement).toBe(workingHeader);
+
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(workingRow);
   });
 });

@@ -66,6 +66,7 @@ import {
 import {
   memo,
   Fragment,
+  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -651,14 +652,6 @@ function TopStatusIcon(props: { icon: keyof typeof TOP_STATUS_ICONS; className: 
   return <Icon aria-hidden className={cn("shrink-0", props.className)} />;
 }
 
-export interface SidebarThreadBranchControl {
-  readonly hasChildren: boolean;
-  readonly expanded: boolean;
-  readonly onToggle: () => void;
-  readonly onHoverStart?: (() => void) | undefined;
-  readonly onHoverEnd?: (() => void) | undefined;
-}
-
 type SidebarThreadRowProps = {
   thread: SidebarThreadSummary;
   // "folder" is a one-line row inside a boring sidebar project folder;
@@ -717,7 +710,12 @@ type SidebarThreadRowProps = {
   onUnpin: (threadRef: ScopedThreadRef) => void;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
-  branchControl?: SidebarThreadBranchControl | undefined;
+  hasBranchChildren?: boolean | undefined;
+  branchExpanded?: boolean | undefined;
+  branchHoverProbeEligible?: boolean | undefined;
+  onBranchToggle?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  onBranchHoverStart?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  onBranchHoverEnd?: ((threadRef: ScopedThreadRef) => void) | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
   preview?: boolean | undefined;
 };
@@ -1030,26 +1028,48 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     event.preventDefault();
     onContextMenu(threadRef, { x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
   };
+  const hasBranchChildren = props.hasBranchChildren === true;
+  const branchExpanded = props.branchExpanded === true;
+  const branchHoverProbeEligible = props.branchHoverProbeEligible === true;
+  const { onBranchToggle, onBranchHoverStart, onBranchHoverEnd } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels any pending debounced hover probe if the row unmounts or leaves the probe window
+  useEffect(() => {
+    if (!branchHoverProbeEligible || onBranchHoverEnd === undefined) return;
+    const ref = scopeThreadRef(thread.environmentId, thread.id);
+    return () => {
+      onBranchHoverEnd(ref);
+    };
+  }, [branchHoverProbeEligible, onBranchHoverEnd, thread.environmentId, thread.id]);
   const handlePointerEnter = (event: ReactPointerEvent<HTMLDivElement>) => {
     intentPrefetch.onPointerEnter?.(event);
-    props.branchControl?.onHoverStart?.();
+    if (branchHoverProbeEligible) {
+      onBranchHoverStart?.(threadRef);
+    }
   };
   const handlePointerLeave = () => {
     intentPrefetch.onPointerLeave?.();
-    props.branchControl?.onHoverEnd?.();
+    if (branchHoverProbeEligible) {
+      onBranchHoverEnd?.(threadRef);
+    }
   };
   const handleKeyDownCapture = (event: ReactKeyboardEvent) => {
-    if (event.target !== event.currentTarget || !props.branchControl?.hasChildren) return;
-    if (event.key === "ArrowRight" && !props.branchControl.expanded) {
-      event.preventDefault();
-      event.stopPropagation();
-      props.branchControl.onToggle();
+    if (
+      event.target !== event.currentTarget ||
+      !hasBranchChildren ||
+      onBranchToggle === undefined
+    ) {
       return;
     }
-    if (event.key === "ArrowLeft" && props.branchControl.expanded) {
+    if (event.key === "ArrowRight" && !branchExpanded) {
       event.preventDefault();
       event.stopPropagation();
-      props.branchControl.onToggle();
+      onBranchToggle(threadRef);
+      return;
+    }
+    if (event.key === "ArrowLeft" && branchExpanded) {
+      event.preventDefault();
+      event.stopPropagation();
+      onBranchToggle(threadRef);
     }
   };
   const handleKeyDown = (event: ReactKeyboardEvent) => {
@@ -1281,29 +1301,30 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       ) : null}
     </span>
   );
-  const branchToggleButton = props.branchControl?.hasChildren ? (
-    <button
-      type="button"
-      data-sidebar-branch-toggle="true"
-      aria-expanded={props.branchControl.expanded}
-      aria-label={props.branchControl.expanded ? gt("Collapse subagents") : gt("Expand subagents")}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        props.branchControl?.onToggle();
-      }}
-      className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-    >
-      <ChevronRightIcon
-        aria-hidden
-        className={cn(
-          "size-3.5 transition-transform duration-150",
-          props.branchControl.expanded && "rotate-90",
-        )}
-      />
-    </button>
-  ) : null;
+  const branchToggleButton =
+    hasBranchChildren && onBranchToggle !== undefined ? (
+      <button
+        type="button"
+        data-sidebar-branch-toggle="true"
+        aria-expanded={branchExpanded}
+        aria-label={branchExpanded ? gt("Collapse subagents") : gt("Expand subagents")}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onBranchToggle(threadRef);
+        }}
+        className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <ChevronRightIcon
+          aria-hidden
+          className={cn(
+            "size-3.5 transition-transform duration-150",
+            branchExpanded && "rotate-90",
+          )}
+        />
+      </button>
+    ) : null;
 
   const prBadgeShape = useSharedThreadPullRequestBadge(
     thread.environmentId,

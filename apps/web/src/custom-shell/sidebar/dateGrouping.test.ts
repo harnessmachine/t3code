@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   groupThreadsByCreatedDate,
+  isWithinDateWindow,
   SIDEBAR_DATE_WINDOW_DAYS,
   type DateBucketId,
   type DateGroupedThreads,
@@ -219,5 +220,51 @@ describe("groupThreadsByCreatedDate", () => {
 
     expect(result.buckets).toEqual([]);
     expect(result.hiddenOlderThreads.map((t) => t.id)).toEqual(["old-2", "old-1"]);
+    expect(result.hiddenOlderCount).toBe(2);
+    expect(result.visibleThreads).toEqual([]);
+  });
+
+  it("returns hiddenOlderCount and visibleThreads respecting collapsedBuckets while preserving activeThreadKey", () => {
+    const nowMs = localMs(2026, 11, 10, 12, 0, 0);
+    const threads: TestThread[] = [
+      { id: "today-1", createdAt: localIso(2026, 11, 10, 9, 0) },
+      { id: "earlier-1", createdAt: localIso(2026, 11, 8, 9, 0) },
+      { id: "old-active", createdAt: localIso(2026, 10, 1, 9, 0) },
+      { id: "old-hidden", createdAt: localIso(2026, 10, 5, 9, 0) },
+    ];
+
+    const collapsedResult = groupThreadsByCreatedDate({
+      threads,
+      nowMs,
+      activeThreadKey: "old-active",
+      collapsedBuckets: new Set(["earlier"]),
+    });
+
+    expect(collapsedResult.hiddenOlderCount).toBe(1);
+    expect(collapsedResult.visibleThreads.map((t) => t.id)).toEqual(["today-1", "old-active"]);
+
+    const showOlderResult = groupThreadsByCreatedDate({
+      threads,
+      nowMs,
+      activeThreadKey: "old-active",
+      showOlder: true,
+    });
+    expect(showOlderResult.hiddenOlderCount).toBe(1);
+    expect(showOlderResult.hiddenOlderThreads).toEqual([]);
+    expect(showOlderResult.visibleThreads.map((t) => t.id)).toEqual([
+      "today-1",
+      "earlier-1",
+      "old-hidden",
+      "old-active",
+    ]);
+  });
+
+  it("matches calendar day window in isWithinDateWindow across midnight and DST boundaries", () => {
+    const nowMs = localMs(2026, 11, 10, 15, 0, 0);
+    expect(isWithinDateWindow(localIso(2026, 11, 10, 0, 0, 1), nowMs)).toBe(true);
+    expect(isWithinDateWindow(localIso(2026, 11, 7, 0, 0, 1), nowMs)).toBe(true);
+    expect(isWithinDateWindow(localIso(2026, 11, 6, 23, 59, 59), nowMs)).toBe(false);
+    expect(isWithinDateWindow("not-a-timestamp", nowMs)).toBe(false);
+    expect(isWithinDateWindow(localIso(2026, 11, 12, 12, 0, 0), nowMs)).toBe(true);
   });
 });
