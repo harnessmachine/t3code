@@ -19,15 +19,17 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
-import { render } from "../../../test/render";
+import { render, act } from "../../../test/render";
 import Sidebar from "../../components/Sidebar";
 import { SidebarProvider } from "../../components/ui/sidebar";
 import { useHandleNewThread } from "../../hooks/useHandleNewThread";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../../hooks/useSettings";
+import { useThreadActions } from "../../hooks/useThreadActions";
 import { useThreadRouteTarget } from "../../hooks/useThreadRouteTarget";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { useThreadSelectionStore } from "../../threadSelectionStore";
@@ -53,6 +55,7 @@ vi.mock("../../state/entities", { spy: true });
 vi.mock("../../state/environments", { spy: true });
 vi.mock("../../hooks/useHandleNewThread", { spy: true });
 vi.mock("../../hooks/useNowMinute", { spy: true });
+vi.mock("../../hooks/useThreadActions", { spy: true });
 vi.mock("../../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("../../state/session", { spy: true });
 vi.mock("../../state/terminalSessions", { spy: true });
@@ -414,6 +417,135 @@ describe("Sidebar custom-shell integration", () => {
     workingHeader.focus();
     expect(document.activeElement).toBe(workingHeader);
 
+    await userEvent.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(workingRow);
+  });
+
+  it("reorders Pinned threads without including top Working threads in pinnedOrder and keeps ArrowDown on working-top-header", async () => {
+    using stack = new DisposableStack();
+    const workingThread = makeShell(
+      "thread-working-pin",
+      "Working Top Task",
+      "2026-12-01T14:30:00.000Z",
+      {
+        runtime: {
+          status: "running",
+          providerName: "codex",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          updatedAt: "2026-12-01T14:30:00.000Z",
+          activeRunId: null,
+          lastError: null,
+        },
+      },
+    );
+    const pinnedFirst = makeShell("thread-pin-1", "Pinned First", "2026-12-01T10:00:00.000Z", {
+      pinnedAt: "2026-12-01T10:00:00.000Z",
+      pinOrderKey: "a0",
+    });
+    const pinnedSecond = makeShell("thread-pin-2", "Pinned Second", "2026-12-01T11:00:00.000Z", {
+      pinnedAt: "2026-12-01T11:00:00.000Z",
+      pinOrderKey: "a1",
+    });
+    const todayThread = makeShell("thread-today-pin", "Today Task", "2026-12-01T12:00:00.000Z");
+
+    setupSidebarEnvironment(
+      stack,
+      [workingThread, pinnedFirst, pinnedSecond, todayThread],
+      todayThread.id,
+    );
+
+    const reorderPinnedThread = vi.fn<ReturnType<typeof useThreadActions>["reorderPinnedThread"]>(
+      async () => AsyncResult.success({ sequence: 1 }),
+    );
+    const actualUseThreadActions = vi.mocked(useThreadActions).getMockImplementation();
+    vi.mocked(useThreadActions).mockImplementation(() => {
+      const base = actualUseThreadActions
+        ? actualUseThreadActions()
+        : ({} as ReturnType<typeof useThreadActions>);
+      return {
+        ...base,
+        reorderPinnedThread,
+      };
+    });
+    stack.defer(() => {
+      vi.mocked(useThreadActions).mockReset();
+    });
+
+    const router = makeTestRouter(`/${ENV_ID}/${todayThread.id}`);
+    await router.load();
+    await using screen = await render(<RouterProvider router={router} />, { router: false });
+
+    const workingHeader = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-row="working-top-header"]',
+    )!;
+    const workingKey = scopedThreadKey(scopeThreadRef(ENV_ID, workingThread.id));
+    const workingRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${CSS.escape(workingKey)}"]`,
+    )!;
+    const pinnedFirstKey = scopedThreadKey(scopeThreadRef(ENV_ID, pinnedFirst.id));
+    const pinnedSecondKey = scopedThreadKey(scopeThreadRef(ENV_ID, pinnedSecond.id));
+    const pinnedFirstRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${CSS.escape(pinnedFirstKey)}"]`,
+    )!;
+    const pinnedSecondRow = screen.container.querySelector<HTMLElement>(
+      `[data-sidebar-row="${CSS.escape(pinnedSecondKey)}"]`,
+    )!;
+
+    expect(workingHeader).not.toBeNull();
+    expect(workingRow).not.toBeNull();
+    expect(pinnedFirstRow).not.toBeNull();
+    expect(pinnedSecondRow).not.toBeNull();
+
+    // Drag pinnedSecond above pinnedFirst.
+    const firstRect = pinnedFirstRow.getBoundingClientRect();
+    const secondRect = pinnedSecondRow.getBoundingClientRect();
+    const pointer = (type: string, x: number, y: number) =>
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 1,
+        isPrimary: true,
+        button: 0,
+        buttons: type === "pointerup" ? 0 : 1,
+        clientX: x,
+        clientY: y,
+      });
+
+    await act(() => {
+      pinnedSecondRow.dispatchEvent(
+        pointer("pointerdown", secondRect.left + 20, secondRect.top + secondRect.height / 2),
+      );
+      document.dispatchEvent(
+        pointer("pointermove", secondRect.left + 20, secondRect.top + secondRect.height / 2 - 10),
+      );
+    });
+    await act(() => {
+      document.dispatchEvent(
+        pointer("pointermove", firstRect.left + 20, firstRect.top + firstRect.height / 4),
+      );
+    });
+    await act(() => {
+      document.dispatchEvent(
+        pointer("pointerup", firstRect.left + 20, firstRect.top + firstRect.height / 4),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(reorderPinnedThread).toHaveBeenCalled();
+    });
+
+    // Only pinned threads are reordered; the unpinned top Working thread must never be included.
+    const reorderedThreadIds = reorderPinnedThread.mock.calls.map(([ref]) => ref.threadId);
+    expect(reorderedThreadIds.length).toBeGreaterThanOrEqual(1);
+    expect(reorderedThreadIds).toContain(pinnedSecond.id);
+    expect(reorderedThreadIds).not.toContain(workingThread.id);
+    for (const threadId of reorderedThreadIds) {
+      expect([pinnedFirst.id, pinnedSecond.id]).toContain(threadId);
+    }
+
+    // ArrowDown from working-top-header still focuses into the Working list.
+    workingHeader.focus();
+    expect(document.activeElement).toBe(workingHeader);
     await userEvent.keyboard("{ArrowDown}");
     expect(document.activeElement).toBe(workingRow);
   });

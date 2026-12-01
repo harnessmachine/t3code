@@ -13288,5 +13288,17 @@
   "5fa1bf9356566f49": "Öffne den Chat, aus dem diese Aufnahme stammt, und versuche es erneut.",
   "fe58cbefbe807434": "Versuche fehlgeschlagene Datei-Uploads erneut oder entferne sie, bevor du diesen Prompt ablegst",
   "987dc6b9898eff50": "Workflow-Lauf",
-  "cc33fdbe7deb587e": "Wähle zuerst einen Lauf aus"
+  "cc33fdbe7deb587e": "Wähle zuerst einen Lauf aus",
+  "7d706f75ffbb3bf7": "Nach Datum gruppieren: ein",
+  "dcbbb041c6e53577": "Nach Datum gruppieren",
+  "8b51af1538865374": "Subagenten einklappen",
+  "73618a7d7e030b6c": "Subagenten ausklappen",
+  "25f547c5f38d083b": "Heute",
+  "4ce330d2b8d2e2f2": "Gestern",
+  "246a38bb3b5161b5": "Früher",
+  "52208043531f27eb": "Ältere anzeigen ({count})",
+  "10f8728416748386": "Subagenten-Threads",
+  "4a38903b3ffc7e64": "Subagenten werden geladen…",
+  "bb587c71ad619254": "Subagenten konnten nicht geladen werden",
+  "eec3d780f363a369": "Fehler beim Laden der Subagenten"
 }

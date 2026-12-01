@@ -13296,5 +13296,17 @@
   "5fa1bf9356566f49": "Otwórz czat, z którego pochodzi ten zrzut ekranu lub nagranie, i spróbuj ponownie.",
   "fe58cbefbe807434": "Ponów albo usuń nieudane przesyłanie plików przed odłożeniem tego promptu",
   "987dc6b9898eff50": "Uruchomienie przepływu pracy",
-  "cc33fdbe7deb587e": "Najpierw wybierz uruchomienie"
+  "cc33fdbe7deb587e": "Najpierw wybierz uruchomienie",
+  "7d706f75ffbb3bf7": "Grupuj według daty: wł.",
+  "dcbbb041c6e53577": "Grupuj według daty",
+  "8b51af1538865374": "Zwiń podagentów",
+  "73618a7d7e030b6c": "Rozwiń podagentów",
+  "25f547c5f38d083b": "Dzisiaj",
+  "4ce330d2b8d2e2f2": "Wczoraj",
+  "246a38bb3b5161b5": "Wcześniej",
+  "52208043531f27eb": "Pokaż starsze ({count})",
+  "10f8728416748386": "Wątki podagentów",
+  "4a38903b3ffc7e64": "Ładowanie podagentów…",
+  "bb587c71ad619254": "Nie udało się załadować podagentów",
+  "eec3d780f363a369": "Błąd ładowania podagentów"
 }

@@ -204,4 +204,37 @@ describe("SidebarDateGroups and SidebarWorkingTopSection", () => {
     expect(screen.container.querySelector('[data-testid="row-recent-earlier"]')).toBeNull();
     expect(screen.container.querySelector('[data-testid="row-old-active"]')).not.toBeNull();
   });
+
+  it("automatically expands a collapsed Earlier bucket when Show older is clicked", async () => {
+    using _storage = resetLocalStorage();
+    const nowMs = localMs(2026, 11, 10, 15);
+    const threads: FixtureThread[] = [
+      { id: "recent-earlier", title: "Recent Earlier", createdAt: localIso(2026, 11, 8, 10) },
+      { id: "older-hidden", title: "Older Hidden", createdAt: localIso(2026, 10, 20, 10) },
+    ];
+
+    await using screen = await render(
+      <SidebarDateGroups threads={threads} nowMs={nowMs} renderRow={renderFixtureRow} />,
+    );
+
+    const earlierToggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-date-group-toggle-earlier"]',
+    )!;
+    const showOlderButton = screen.container.querySelector<HTMLButtonElement>(
+      '[data-testid="sidebar-date-groups-show-older"]',
+    )!;
+
+    // Collapse the Earlier bucket first.
+    await userEvent.click(earlierToggle);
+    expect(earlierToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.container.querySelector('[data-testid="row-recent-earlier"]')).toBeNull();
+    expect(screen.container.querySelector('[data-testid="row-older-hidden"]')).toBeNull();
+
+    // Clicking Show older automatically expands Earlier and reveals older threads.
+    await userEvent.click(showOlderButton);
+    expect(earlierToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.container.querySelector('[data-testid="row-recent-earlier"]')).not.toBeNull();
+    expect(screen.container.querySelector('[data-testid="row-older-hidden"]')).not.toBeNull();
+    expect(showOlderButton.textContent).toContain("Show less");
+  });
 });

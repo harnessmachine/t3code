@@ -138,6 +138,12 @@ export function SidebarDateGroups<T extends { id: string; createdAt: string }>({
       ? controlledCollapsedBuckets.has(bucketId)
       : storedCollapsed.isCollapsed(bucketId);
   const toggleBucket = onToggleBucket ?? storedCollapsed.toggleBucket;
+  const handleToggleShowOlder = () => {
+    if (!showOlder && isBucketCollapsed("earlier")) {
+      toggleBucket("earlier");
+    }
+    toggleShowOlder();
+  };
 
   const grouped =
     providedGrouped ??
@@ -215,7 +221,7 @@ export function SidebarDateGroups<T extends { id: string; createdAt: string }>({
           type="button"
           data-sidebar-row="date-group:show-older"
           data-testid="sidebar-date-groups-show-older"
-          onClick={toggleShowOlder}
+          onClick={handleToggleShowOlder}
           className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-muted-foreground transition-colors hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
           <ChevronDownIcon

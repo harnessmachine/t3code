@@ -2085,9 +2085,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       return [];
     }
     const items: SidebarListItem[] = [];
-    if (isDateGroupedMode && dateModeState.visibleWorkingTopThreads.length > 0) {
-      items.push(...rowsOf(dateModeState.visibleWorkingTopThreads, "working"));
-    }
     items.push({ kind: "marker", marker: "pinned-header" });
     const pinnedRows = rowsOf(pinnedThreads, "pinned");
     items.push(...pinnedRows);
@@ -2125,15 +2122,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Update the local list too; threadByKey already omits rows moved into collapsed shelves.
     sidebarListItems = sidebarListItemsFresh;
   }
+  const isDraggedThreadPresent =
+    dragState === null ||
+    sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey) ||
+    (isDateGroupedMode &&
+      dateModeState.visibleWorkingTopThreads.some(
+        (thread) => threadShellKey(thread) === dragState.activeKey,
+      ));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the dnd-kit drag sensor when the dragged row leaves the list
   useEffect(() => {
-    if (
-      dragState !== null &&
-      !sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey)
-    ) {
+    if (!isDraggedThreadPresent) {
       cancelThreadDrag();
     }
-  }, [cancelThreadDrag, dragState, sidebarListItems]);
+  }, [cancelThreadDrag, isDraggedThreadPresent]);
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
@@ -3672,6 +3673,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           key={threadKey}
                           sortableId={threadKey}
                           contextDrag={isContextDrag}
+                          droppableDisabled={isDateGroupedMode && section === "working"}
                           sortableDisabled={
                             renamingThreadKey === threadKey ||
                             !draggableThreadKeys.has(threadKey) ||
@@ -3823,11 +3825,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                     }
                     for (const item of sidebarListItems) {
                       if (item.kind === "thread") {
-                        // Folders and date groups draw active (and top working) rows in their own place below.
+                        // Folders and date groups draw active rows in their own place below.
                         if (
                           (projectFolders !== null && item.section === "active") ||
-                          (isDateGroupedMode &&
-                            (item.section === "active" || item.section === "working"))
+                          (isDateGroupedMode && item.section === "active")
                         )
                           continue;
                         items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));

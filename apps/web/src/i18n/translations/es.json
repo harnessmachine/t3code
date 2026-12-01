@@ -13283,5 +13283,17 @@
   "5fa1bf9356566f49": "Abre el chat del que procede esta captura e inténtalo de nuevo.",
   "fe58cbefbe807434": "Reintenta o elimina las cargas de archivos fallidas antes de guardar este prompt",
   "987dc6b9898eff50": "Ejecución del flujo de trabajo",
-  "cc33fdbe7deb587e": "Selecciona primero una ejecución"
+  "cc33fdbe7deb587e": "Selecciona primero una ejecución",
+  "7d706f75ffbb3bf7": "Agrupar por fecha: activado",
+  "dcbbb041c6e53577": "Agrupar por fecha",
+  "8b51af1538865374": "Contraer subagentes",
+  "73618a7d7e030b6c": "Expandir subagentes",
+  "25f547c5f38d083b": "Hoy",
+  "4ce330d2b8d2e2f2": "Ayer",
+  "246a38bb3b5161b5": "Anteriores",
+  "52208043531f27eb": "Mostrar anteriores ({count})",
+  "10f8728416748386": "Hilos de subagentes",
+  "4a38903b3ffc7e64": "Cargando subagentes…",
+  "bb587c71ad619254": "No se pudieron cargar los subagentes",
+  "eec3d780f363a369": "Error al cargar los subagentes"
 }

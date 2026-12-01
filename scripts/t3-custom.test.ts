@@ -2,19 +2,24 @@
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
+import type * as NodeStream from "node:stream";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as NetService from "@t3tools/shared/Net";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import {
   DEFAULT_BACKEND,
+  PortConflictError,
   parseLoopbackHttpBackendUrl,
   resolveDesktopBackendPort,
   runCustomLauncher,
@@ -22,6 +27,18 @@ import {
 } from "./t3-custom.ts";
 
 const TestLayer = Layer.mergeAll(NodeServices.layer, NetService.layer);
+
+const isPortConflictError = Schema.is(PortConflictError);
+
+function probeHttpStatus(url: string): Promise<number> {
+  return new Promise((resolve) => {
+    const req = NodeHttp.get(url, (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on("error", () => resolve(0));
+  });
+}
 
 const httpGet = (url: string) =>
   Effect.callback<
@@ -84,7 +101,12 @@ const startMockBackend = Effect.fn("test.startMockBackend")(function* () {
     res.end("not found");
   });
 
+  const upgradeSockets = new Set<NodeStream.Duplex>();
   server.on("upgrade", (_req, socket) => {
+    upgradeSockets.add(socket);
+    socket.once("close", () => {
+      upgradeSockets.delete(socket);
+    });
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
     );
@@ -102,6 +124,10 @@ const startMockBackend = Effect.fn("test.startMockBackend")(function* () {
     }),
     () =>
       Effect.callback<void>((resume) => {
+        for (const socket of upgradeSockets) {
+          if (!socket.destroyed) socket.destroy();
+        }
+        upgradeSockets.clear();
         server.closeAllConnections();
         server.close(() => resume(Effect.void));
       }),
@@ -218,6 +244,90 @@ describe("t3-custom launcher", () => {
         assert.isTrue(Exit.isFailure(badEnv));
       }).pipe(Effect.scoped, Effect.provide(TestLayer)),
     );
+
+    it.effect("rejects explicit port conflict and skips excluded static port during scan", () =>
+      Effect.gen(function* () {
+        // Explicit --backend-port colliding with --port 4173 fails with PortConflictError.
+        const explicitConflict = yield* Effect.exit(
+          resolveDesktopBackendPort({
+            configuredPort: 4173,
+            excludedPorts: new Set([4173]),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(explicitConflict));
+        if (Exit.isFailure(explicitConflict)) {
+          const failure = Cause.findErrorOption(explicitConflict.cause);
+          assert.isTrue(
+            Option.isSome(failure) && isPortConflictError(failure.value),
+            "Expected PortConflictError for explicit --backend-port conflict",
+          );
+        }
+
+        // Explicit T3CODE_PORT colliding with --port 4173 fails with PortConflictError.
+        const envConflict = yield* Effect.exit(
+          resolveDesktopBackendPort({
+            envPort: "4173",
+            excludedPorts: new Set([4173]),
+          }),
+        );
+        assert.isTrue(Exit.isFailure(envConflict));
+        if (Exit.isFailure(envConflict)) {
+          const failure = Cause.findErrorOption(envConflict.cause);
+          assert.isTrue(
+            Option.isSome(failure) && isPortConflictError(failure.value),
+            "Expected PortConflictError for T3CODE_PORT conflict",
+          );
+        }
+
+        // Auto-scan when --port is 3773 skips 3773 and picks another free port.
+        const scanned = yield* resolveDesktopBackendPort({
+          startPort: 3773,
+          excludedPorts: new Set([3773]),
+        });
+        assert.isTrue(scanned.selectedByScan);
+        assert.notEqual(scanned.port, 3773);
+        assert.isAtLeast(scanned.port, 3774);
+      }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
+
+    it.effect(
+      "rejects --desktop launch when --port and --backend-port are identical before binding",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { root, distDir } = yield* createTempDistDir();
+          const t3Home = path.join(root, "t3home");
+          yield* fs.makeDirectory(path.join(t3Home, "userdata"), { recursive: true });
+          yield* fs.writeFileString(path.join(t3Home, "userdata", "statev2.sqlite"), "");
+          const stubBin = path.join(root, "fake-desktop.sh");
+          yield* fs.writeFileString(stubBin, "#!/bin/sh\nexit 0\n");
+
+          const exit = yield* Effect.exit(
+            runCustomLauncher({
+              desktop: true,
+              serveOnly: false,
+              build: false,
+              host: "127.0.0.1",
+              port: 4173,
+              backend: DEFAULT_BACKEND,
+              backendPort: 4173,
+              noProxy: false,
+              t3Home,
+              appBin: stubBin,
+              distDir,
+            }),
+          );
+          assert.isTrue(Exit.isFailure(exit));
+          if (Exit.isFailure(exit)) {
+            const failure = Cause.findErrorOption(exit.cause);
+            assert.isTrue(
+              Option.isSome(failure) && isPortConflictError(failure.value),
+              "Expected PortConflictError from runCustomLauncher when --port === --backend-port",
+            );
+          }
+        }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
   });
 
   describe("static server, SPA fallback, and HTTP/WS proxy", () => {
@@ -315,6 +425,87 @@ describe("t3-custom launcher", () => {
         );
         assert.include(upgraded, "101 Switching Protocols");
       }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
+
+    it.live(
+      "shuts down --serve-only quickly (< 1s) and closes client socket while a proxied WebSocket stays open",
+      () =>
+        Effect.gen(function* () {
+          const { distDir } = yield* createTempDistDir();
+          const backend = yield* startMockBackend();
+          const net = yield* NetService.NetService;
+          const servePort = yield* net.reserveLoopbackPort("127.0.0.1");
+
+          const fiber = yield* Effect.forkChild(
+            runCustomLauncher({
+              desktop: false,
+              serveOnly: true,
+              build: false,
+              host: "127.0.0.1",
+              port: servePort,
+              backend: backend.origin,
+              backendPort: undefined,
+              noProxy: false,
+              t3Home: undefined,
+              appBin: "/nonexistent",
+              distDir,
+            }),
+          );
+
+          // Wait until the --serve-only HTTP server is listening.
+          yield* Effect.promise(() =>
+            expect
+              .poll(() => probeHttpStatus(`http://127.0.0.1:${servePort}/`), { timeout: 5000 })
+              .toBe(200),
+          );
+
+          // Open a real loopback WebSocket through the --serve-only proxy and leave it open.
+          let clientClosed = false;
+          let handshakeResolve!: () => void;
+          const handshakeReady = new Promise<void>((resolve) => {
+            handshakeResolve = resolve;
+          });
+          const clientClosePromise = new Promise<void>((resolve) => {
+            const socket = NodeNet.connect(servePort, "127.0.0.1", () => {
+              socket.write(
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+              );
+            });
+            let handshakeBuf = "";
+            let handshakeDone = false;
+            socket.on("data", (chunk) => {
+              if (handshakeDone) return;
+              handshakeBuf += chunk.toString("utf8");
+              if (handshakeBuf.includes("101 Switching Protocols")) {
+                handshakeDone = true;
+                handshakeResolve();
+              }
+            });
+            socket.on("close", () => {
+              clientClosed = true;
+              resolve();
+            });
+            socket.on("error", () => {
+              // Ignore ECONNRESET when server force-destroys the socket on shutdown.
+            });
+          });
+
+          yield* Effect.promise(() => handshakeReady);
+          assert.isFalse(clientClosed);
+
+          // Interrupt --serve-only WITHOUT disconnecting the client first; must complete in < 1s.
+          const interrupted = yield* Fiber.interrupt(fiber).pipe(Effect.timeoutOption("1 second"));
+          assert.isTrue(
+            Option.isSome(interrupted),
+            "Expected --serve-only shutdown with open WS to finish in < 1s",
+          );
+
+          const clientClosedInTime = yield* Effect.promise(() => clientClosePromise).pipe(
+            Effect.timeoutOption("1 second"),
+          );
+          assert.isTrue(Option.isSome(clientClosedInTime));
+          assert.isTrue(clientClosed);
+        }).pipe(Effect.scoped, Effect.provide(TestLayer)),
     );
   });
 

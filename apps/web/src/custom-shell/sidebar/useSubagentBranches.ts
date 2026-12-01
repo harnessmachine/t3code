@@ -86,13 +86,19 @@ function normalizeFetchedFamily(
   );
 }
 
+interface CachedFamilyEntry {
+  readonly environmentId: EnvironmentId;
+  readonly generation: number;
+  readonly threads: ReadonlyArray<SidebarSubagentThreadLike>;
+}
+
 function readEnvironmentGeneration(environmentId: EnvironmentId): number {
   return appAtomRegistry.get(environmentShell.stateValueAtom(environmentId)).generation;
 }
 
 function collectRemovedAtByKey(
   allThreads: ReadonlyArray<SidebarSubagentThreadLike>,
-  familyThreadsByKey: Readonly<Record<string, ReadonlyArray<SidebarSubagentThreadLike>>>,
+  activeFamilyEntries: ReadonlyArray<CachedFamilyEntry>,
   explicitRemovedAtByKey: ReadonlyMap<string, number> | undefined,
   useAtomStore: boolean,
 ): ReadonlyMap<string, number> | undefined {
@@ -104,8 +110,9 @@ function collectRemovedAtByKey(
   for (const thread of allThreads) {
     environmentIds.add(thread.environmentId);
   }
-  for (const familyThreads of Object.values(familyThreadsByKey)) {
-    for (const thread of familyThreads) {
+  for (const entry of activeFamilyEntries) {
+    environmentIds.add(entry.environmentId);
+    for (const thread of entry.threads) {
       environmentIds.add(thread.environmentId);
     }
   }
@@ -138,7 +145,7 @@ export function useSubagentBranches(
   const expandedBranches = useExpandedSubagentBranches();
 
   const [familyThreadsByKey, setFamilyThreadsByKey] = useState<
-    Readonly<Record<string, ReadonlyArray<SidebarSubagentThreadLike>>>
+    Readonly<Record<string, CachedFamilyEntry>>
   >({});
   const [loadStateByKey, setLoadStateByKey] = useState<
     Readonly<Record<string, SubagentBranchLoadState>>
@@ -146,6 +153,7 @@ export function useSubagentBranches(
 
   const mountedRef = useRef(true);
   const generationKeyRef = useRef(shellGenerationKey);
+  const lastSeenGenerationByEnvRef = useRef(new Map<EnvironmentId, number>());
   const loadedGenerationByKeyRef = useRef(new Map<string, number>());
   const probedGenerationByKeyRef = useRef(new Map<string, number>());
   const inFlightKeysRef = useRef(new Set<string>());
@@ -165,6 +173,27 @@ export function useSubagentBranches(
   const currentGenerationFor = (environmentId: EnvironmentId): number =>
     useAtomStore ? readEnvironmentGeneration(environmentId) : 1;
 
+  const syncEnvironmentGeneration = (environmentId: EnvironmentId): number => {
+    const generation = currentGenerationFor(environmentId);
+    if (!useAtomStore) return generation;
+    const previous = lastSeenGenerationByEnvRef.current.get(environmentId);
+    if (previous !== undefined && previous !== generation) {
+      const envPrefix = `${environmentId}:`;
+      for (const key of probedGenerationByKeyRef.current.keys()) {
+        if (key.startsWith(envPrefix)) {
+          probedGenerationByKeyRef.current.delete(key);
+        }
+      }
+      for (const key of loadedGenerationByKeyRef.current.keys()) {
+        if (key.startsWith(envPrefix)) {
+          loadedGenerationByKeyRef.current.delete(key);
+        }
+      }
+    }
+    lastSeenGenerationByEnvRef.current.set(environmentId, generation);
+    return generation;
+  };
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pending hover probe timers and releases mounted threadFamilies handles on unmount
   useEffect(() => {
     mountedRef.current = true;
@@ -172,6 +201,8 @@ export function useSubagentBranches(
     const queue = probeQueueRef.current;
     const unsubscribes = familyUnsubscribesRef.current;
     const releases = familyReleasesRef.current;
+    const inFlight = inFlightKeysRef.current;
+    const inFlightProbes = inFlightProbeKeysRef.current;
     return () => {
       mountedRef.current = false;
       for (const timer of timers.values()) {
@@ -187,6 +218,8 @@ export function useSubagentBranches(
         release();
       }
       releases.clear();
+      inFlight.clear();
+      inFlightProbes.clear();
     };
   }, []);
 
@@ -201,6 +234,18 @@ export function useSubagentBranches(
       release();
       familyReleasesRef.current.delete(key);
     }
+    inFlightKeysRef.current.delete(key);
+    if (inFlightProbeKeysRef.current.delete(key)) {
+      drainProbeQueue();
+    }
+    setLoadStateByKey((current) => {
+      const existing = current[key];
+      if (existing === undefined || !existing.loading) return current;
+      return {
+        ...current,
+        [key]: { ...existing, loading: false },
+      };
+    });
   };
 
   const finishInFlight = (key: string, mode: "expand" | "probe"): void => {
@@ -217,7 +262,7 @@ export function useSubagentBranches(
     mode: "expand" | "probe",
     forceRetry: boolean,
   ): void => {
-    const generation = readEnvironmentGeneration(threadRef.environmentId);
+    const generation = syncEnvironmentGeneration(threadRef.environmentId);
     if (generation === 0) {
       // Authoritative shell has not landed yet; do not consume a probe slot.
       if (mode === "probe") {
@@ -255,11 +300,12 @@ export function useSubagentBranches(
 
     const familyAtom = threadFamilies.familyAtom(threadRef.environmentId, threadRef.threadId);
     let settledThisLoad = false;
+    let subscriptionActive = true;
 
     const handleResult = (
       result: AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>,
     ): void => {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || !subscriptionActive) return;
       const readState = threadFamilyRead(result);
 
       if (readState === "pending") {
@@ -273,13 +319,17 @@ export function useSubagentBranches(
       }
 
       if (readState === "settled" && AsyncResult.isSuccess(result)) {
-        const currentGen = readEnvironmentGeneration(threadRef.environmentId);
+        const currentGen = syncEnvironmentGeneration(threadRef.environmentId);
         loadedGenerationByKeyRef.current.set(key, currentGen);
         probedGenerationByKeyRef.current.set(key, currentGen);
         const normalized = normalizeFetchedFamily(threadRef.environmentId, result.value);
         setFamilyThreadsByKey((current) => ({
           ...current,
-          [key]: normalized,
+          [key]: {
+            environmentId: threadRef.environmentId,
+            generation: currentGen,
+            threads: normalized,
+          },
         }));
         setLoadStateByKey((current) => ({
           ...current,
@@ -311,7 +361,11 @@ export function useSubagentBranches(
       }
     };
 
-    const unsubscribe = appAtomRegistry.subscribe(familyAtom, handleResult, { immediate: true });
+    const rawUnsubscribe = appAtomRegistry.subscribe(familyAtom, handleResult, { immediate: true });
+    const unsubscribe = () => {
+      subscriptionActive = false;
+      rawUnsubscribe();
+    };
     if (settledThisLoad && mode === "probe") {
       unsubscribe();
     } else {
@@ -359,7 +413,11 @@ export function useSubagentBranches(
         const normalized = normalizeFetchedFamily(threadRef.environmentId, payload);
         setFamilyThreadsByKey((current) => ({
           ...current,
-          [key]: normalized,
+          [key]: {
+            environmentId: threadRef.environmentId,
+            generation,
+            threads: normalized,
+          },
         }));
         setLoadStateByKey((current) => ({
           ...current,
@@ -389,7 +447,7 @@ export function useSubagentBranches(
     while (inFlightProbeKeysRef.current.size < maxConcurrentProbes) {
       const next = probeQueueRef.current.shift();
       if (next === undefined) break;
-      const generation = currentGenerationFor(next.ref.environmentId);
+      const generation = syncEnvironmentGeneration(next.ref.environmentId);
       if (
         (useAtomStore && generation === 0) ||
         probedGenerationByKeyRef.current.get(next.key) === generation ||
@@ -403,14 +461,19 @@ export function useSubagentBranches(
   };
 
   const mergedThreads: SidebarSubagentThreadLike[] = [...allThreads];
-  for (const familyThreads of Object.values(familyThreadsByKey)) {
-    for (const thread of familyThreads) {
+  const activeFamilyEntries: CachedFamilyEntry[] = [];
+  for (const entry of Object.values(familyThreadsByKey)) {
+    if (useAtomStore && entry.generation !== readEnvironmentGeneration(entry.environmentId)) {
+      continue;
+    }
+    activeFamilyEntries.push(entry);
+    for (const thread of entry.threads) {
       mergedThreads.push(thread);
     }
   }
   const removedAtByKey = collectRemovedAtByKey(
     allThreads,
-    familyThreadsByKey,
+    activeFamilyEntries,
     options.removedAtByKey,
     useAtomStore,
   );
@@ -421,8 +484,18 @@ export function useSubagentBranches(
   const getBranchNodes = (parentKey: string): ReadonlyArray<SubagentBranchNode> =>
     buildSubagentTree(parentKey, index, maxDepth);
 
-  const getBranchLoadState = (threadKey: string): SubagentBranchLoadState =>
-    loadStateByKey[threadKey] ?? IDLE_LOAD_STATE;
+  const getBranchLoadState = (threadKey: string): SubagentBranchLoadState => {
+    const state = loadStateByKey[threadKey] ?? IDLE_LOAD_STATE;
+    if (!useAtomStore) return state;
+    const cached = familyThreadsByKey[threadKey];
+    if (
+      cached !== undefined &&
+      cached.generation !== readEnvironmentGeneration(cached.environmentId)
+    ) {
+      return state.loaded ? { ...state, loaded: false } : state;
+    }
+    return state;
+  };
 
   const cancelHoverProbe = (threadRef: ScopedThreadRef): void => {
     const key = scopedThreadKey(threadRef);
@@ -440,7 +513,7 @@ export function useSubagentBranches(
   const scheduleHoverProbe = (threadRef: ScopedThreadRef): void => {
     syncGeneration();
     const key = scopedThreadKey(threadRef);
-    const generation = currentGenerationFor(threadRef.environmentId);
+    const generation = syncEnvironmentGeneration(threadRef.environmentId);
     if (
       (useAtomStore && generation === 0) ||
       probedGenerationByKeyRef.current.get(key) === generation ||
@@ -455,7 +528,7 @@ export function useSubagentBranches(
     const timer = setTimeout(() => {
       probeTimersRef.current.delete(key);
       if (!mountedRef.current) return;
-      const latestGeneration = currentGenerationFor(threadRef.environmentId);
+      const latestGeneration = syncEnvironmentGeneration(threadRef.environmentId);
       if (
         (useAtomStore && latestGeneration === 0) ||
         probedGenerationByKeyRef.current.get(key) === latestGeneration ||

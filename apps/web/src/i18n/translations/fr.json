@@ -13288,5 +13288,17 @@
   "5fa1bf9356566f49": "Ouvrez le chat d’où provient cette capture, puis réessayez.",
   "fe58cbefbe807434": "Réessayez ou supprimez les téléversements de fichiers échoués avant de mettre ce prompt de côté",
   "987dc6b9898eff50": "Exécution du workflow",
-  "cc33fdbe7deb587e": "Sélectionnez d’abord une exécution"
+  "cc33fdbe7deb587e": "Sélectionnez d’abord une exécution",
+  "7d706f75ffbb3bf7": "Grouper par date : activé",
+  "dcbbb041c6e53577": "Grouper par date",
+  "8b51af1538865374": "Réduire les sous-agents",
+  "73618a7d7e030b6c": "Développer les sous-agents",
+  "25f547c5f38d083b": "Aujourd’hui",
+  "4ce330d2b8d2e2f2": "Hier",
+  "246a38bb3b5161b5": "Plus tôt",
+  "52208043531f27eb": "Afficher les plus anciens ({count})",
+  "10f8728416748386": "Fils des sous-agents",
+  "4a38903b3ffc7e64": "Chargement des sous-agents…",
+  "bb587c71ad619254": "Impossible de charger les sous-agents",
+  "eec3d780f363a369": "Échec du chargement des sous-agents"
 }

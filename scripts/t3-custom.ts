@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 // @effect-diagnostics nodeBuiltinImport:off -- Serves apps/web/dist and proxies HTTP/WebSocket upgrades over Node HTTP/TCP sockets.
-import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
 import type * as NodeStream from "node:stream";
@@ -75,6 +74,18 @@ export class DesktopBackendPortError extends Schema.TaggedError<DesktopBackendPo
 ) {
   override get message(): string {
     return this.reason;
+  }
+}
+
+export class PortConflictError extends Schema.TaggedError<PortConflictError>()(
+  "PortConflictError",
+  {
+    port: Schema.Int,
+    source: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Port conflict: static server --port ${this.port} cannot be the same as Desktop backend port (${this.source}=${this.port}). Pass distinct ports for --port and --backend-port.`;
   }
 }
 
@@ -161,11 +172,14 @@ export const resolveDesktopBackendPort = Effect.fn("t3Custom.resolveDesktopBacke
     readonly configuredPort?: number | undefined;
     readonly envPort?: string | undefined;
     readonly startPort?: number | undefined;
+    readonly excludedPorts?: ReadonlySet<number> | undefined;
   }): Effect.fn.Return<
     { readonly port: number; readonly selectedByScan: boolean },
-    DesktopBackendPortError,
+    DesktopBackendPortError | PortConflictError,
     NetService.NetService
   > {
+    const excludedPorts = input.excludedPorts;
+
     if (input.configuredPort !== undefined) {
       if (
         !Number.isInteger(input.configuredPort) ||
@@ -174,6 +188,12 @@ export const resolveDesktopBackendPort = Effect.fn("t3Custom.resolveDesktopBacke
       ) {
         return yield* new DesktopBackendPortError({
           reason: `Invalid --backend-port value: ${String(input.configuredPort)} (expected integer 1..${MAX_TCP_PORT}).`,
+        });
+      }
+      if (excludedPorts?.has(input.configuredPort)) {
+        return yield* new PortConflictError({
+          port: input.configuredPort,
+          source: "--backend-port",
         });
       }
       if (!(yield* isPortAvailableForDesktop(input.configuredPort))) {
@@ -192,6 +212,12 @@ export const resolveDesktopBackendPort = Effect.fn("t3Custom.resolveDesktopBacke
           reason: `Invalid T3CODE_PORT environment value "${trimmedEnv}" (expected integer 1..${MAX_TCP_PORT}).`,
         });
       }
+      if (excludedPorts?.has(parsedEnvPort)) {
+        return yield* new PortConflictError({
+          port: parsedEnvPort,
+          source: "T3CODE_PORT",
+        });
+      }
       if (!(yield* isPortAvailableForDesktop(parsedEnvPort))) {
         return yield* new DesktopBackendPortError({
           reason: `T3CODE_PORT=${parsedEnvPort} is already in use. Pass --backend-port <port> with a free port or use --serve-only against the running Desktop server.`,
@@ -202,6 +228,9 @@ export const resolveDesktopBackendPort = Effect.fn("t3Custom.resolveDesktopBacke
 
     const startPort = input.startPort ?? DEFAULT_DESKTOP_BACKEND_PORT;
     for (let port = startPort; port <= MAX_TCP_PORT; port += 1) {
+      if (excludedPorts?.has(port)) {
+        continue;
+      }
       if (yield* isPortAvailableForDesktop(port)) {
         return { port, selectedByScan: true } as const;
       }
@@ -359,43 +388,110 @@ function proxyWebSocketUpgrade(
   });
 }
 
-function serveFile(
+const serveFileEffect = Effect.fn("t3Custom.serveFile")(function* (
+  fs: FileSystem.FileSystem,
   path: Path.Path,
   req: NodeHttp.IncomingMessage,
   res: NodeHttp.ServerResponse,
   filePath: string,
   statusCode = 200,
-): void {
-  const stat = NodeFS.statSync(filePath);
-  res.writeHead(statusCode, {
-    "Content-Type": getMimeType(path, filePath),
-    "Content-Length": stat.size,
-    "Cache-Control": "no-cache",
-  });
+) {
   if (req.method === "HEAD") {
+    const stat = yield* fs.stat(filePath);
+    if (res.destroyed || res.writableEnded) return;
+    res.writeHead(statusCode, {
+      "Content-Type": getMimeType(path, filePath),
+      "Content-Length": String(stat.size),
+      "Cache-Control": "no-cache",
+    });
     res.end();
     return;
   }
-  const stream = NodeFS.createReadStream(filePath);
-  stream.on("error", () => {
-    if (!res.headersSent) {
-      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
-    }
-    if (!res.writableEnded) {
-      res.end("Internal Server Error");
-    }
+
+  const content = yield* fs.readFile(filePath);
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(statusCode, {
+    "Content-Type": getMimeType(path, filePath),
+    "Content-Length": content.byteLength,
+    "Cache-Control": "no-cache",
   });
-  res.on("close", () => {
-    stream.destroy();
-  });
-  stream.pipe(res);
-}
+  res.end(content);
+});
+
+const handleStaticRequest = Effect.fn("t3Custom.handleStaticRequest")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  distDir: string,
+  indexHtmlPath: string,
+  req: NodeHttp.IncomingMessage,
+  res: NodeHttp.ServerResponse,
+  pathname: string,
+) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.writeHead(405, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-cache",
+    });
+    res.end("Method Not Allowed");
+    return;
+  }
+
+  const candidate = safeResolveDistFile(path, distDir, pathname);
+  if (candidate === null) {
+    res.writeHead(400, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-cache",
+    });
+    res.end("Bad Request");
+    return;
+  }
+
+  const candidateStat = yield* fs.stat(candidate).pipe(Effect.option);
+  if (Option.isSome(candidateStat)) {
+    if (candidateStat.value.type === "File") {
+      yield* serveFileEffect(fs, path, req, res, candidate, 200);
+      return;
+    }
+    if (candidateStat.value.type === "Directory") {
+      const nestedIndex = path.join(candidate, "index.html");
+      const nestedStat = yield* fs.stat(nestedIndex).pipe(Effect.option);
+      if (Option.isSome(nestedStat) && nestedStat.value.type === "File") {
+        yield* serveFileEffect(fs, path, req, res, nestedIndex, 200);
+        return;
+      }
+    }
+  }
+
+  if (pathname.startsWith("/assets/")) {
+    res.writeHead(404, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-cache",
+    });
+    res.end("Not Found");
+    return;
+  }
+
+  if (!(yield* fs.exists(indexHtmlPath))) {
+    res.writeHead(404, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-cache",
+    });
+    res.end("Not Found");
+    return;
+  }
+
+  yield* serveFileEffect(fs, path, req, res, indexHtmlPath, 200);
+});
 
 export function createStaticServer(
+  fs: FileSystem.FileSystem,
   path: Path.Path,
   distDir: string,
   proxyTarget: URL | null,
-): NodeHttp.Server {
+): {
+  readonly server: NodeHttp.Server;
+  readonly closeServer: Effect.Effect<void>;
+} {
   const indexHtmlPath = path.join(distDir, "index.html");
   const server = NodeHttp.createServer((req, res) => {
     const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -406,51 +502,34 @@ export function createStaticServer(
       return;
     }
 
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      res.writeHead(405, {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-cache",
-      });
-      res.end("Method Not Allowed");
-      return;
-    }
-
-    const candidate = safeResolveDistFile(path, distDir, pathname);
-    if (candidate === null) {
-      res.writeHead(400, {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-cache",
-      });
-      res.end("Bad Request");
-      return;
-    }
-
-    if (NodeFS.existsSync(candidate)) {
-      const stat = NodeFS.statSync(candidate);
-      if (stat.isFile()) {
-        serveFile(path, req, res, candidate, 200);
-        return;
-      }
-      const nestedIndex = path.join(candidate, "index.html");
-      if (stat.isDirectory() && NodeFS.existsSync(nestedIndex)) {
-        serveFile(path, req, res, nestedIndex, 200);
-        return;
-      }
-    }
-
-    if (pathname.startsWith("/assets/")) {
-      res.writeHead(404, {
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-cache",
-      });
-      res.end("Not Found");
-      return;
-    }
-
-    serveFile(path, req, res, indexHtmlPath, 200);
+    void Effect.runPromise(
+      handleStaticRequest(fs, path, distDir, indexHtmlPath, req, res, pathname).pipe(
+        Effect.catchCause(() =>
+          Effect.sync(() => {
+            if (res.destroyed) return;
+            if (!res.headersSent) {
+              res.writeHead(500, {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "no-cache",
+              });
+            }
+            if (!res.writableEnded) {
+              res.end("Internal Server Error");
+            }
+          }),
+        ),
+      ),
+    );
   });
 
   const activeUpgradeSockets = new Set<NodeStream.Duplex>();
+  const destroyActiveUpgradeSockets = () => {
+    for (const socket of activeUpgradeSockets) {
+      if (!socket.destroyed) socket.destroy();
+    }
+    activeUpgradeSockets.clear();
+  };
+
   if (proxyTarget) {
     server.on("upgrade", (req, socket, head) => {
       const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -466,14 +545,16 @@ export function createStaticServer(
     });
   }
 
-  server.on("close", () => {
-    for (const socket of activeUpgradeSockets) {
-      if (!socket.destroyed) socket.destroy();
-    }
-    activeUpgradeSockets.clear();
+  server.on("close", destroyActiveUpgradeSockets);
+
+  const closeServer = Effect.callback<void>((resume) => {
+    destroyActiveUpgradeSockets();
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+    server.close(() => resume(Effect.void));
   });
 
-  return server;
+  return { server, closeServer };
 }
 
 export const startStaticServer = Effect.fn("t3Custom.startStaticServer")(function* (input: {
@@ -482,13 +563,24 @@ export const startStaticServer = Effect.fn("t3Custom.startStaticServer")(functio
   readonly port: number;
   readonly proxyTarget: URL | null;
 }) {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   return yield* Effect.acquireRelease(
     Effect.callback<
-      { readonly server: NodeHttp.Server; readonly port: number; readonly url: string },
+      {
+        readonly server: NodeHttp.Server;
+        readonly port: number;
+        readonly url: string;
+        readonly closeServer: Effect.Effect<void>;
+      },
       LauncherError
     >((resume) => {
-      const server = createStaticServer(path, input.distDir, input.proxyTarget);
+      const { server, closeServer } = createStaticServer(
+        fs,
+        path,
+        input.distDir,
+        input.proxyTarget,
+      );
       const onError = (error: Error) => {
         resume(
           Effect.fail(
@@ -510,15 +602,12 @@ export const startStaticServer = Effect.fn("t3Custom.startStaticServer")(functio
             server,
             port: boundPort,
             url: `http://${displayHost}:${boundPort}`,
+            closeServer,
           }),
         );
       });
     }),
-    ({ server }) =>
-      Effect.callback<void>((resume) => {
-        server.closeAllConnections();
-        server.close(() => resume(Effect.void));
-      }),
+    ({ closeServer }) => closeServer,
   );
 });
 
@@ -668,9 +757,11 @@ export const runCustomLauncher = Effect.fn("t3Custom.runCustomLauncher")(functio
     });
   }
 
+  const excludedBackendPorts = input.port > 0 ? new Set([input.port]) : undefined;
   const backendPortSelection = yield* resolveDesktopBackendPort({
     configuredPort: input.backendPort,
     envPort: env.T3CODE_PORT,
+    excludedPorts: excludedBackendPorts,
   });
 
   const server = yield* startStaticServer({

@@ -1,11 +1,14 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentShellState } from "@t3tools/client-runtime/state/shell";
 import { DEFAULT_SIDEBAR_ROW_LAYOUT } from "@t3tools/client-runtime/thread-row-layout";
 import {
   EnvironmentId,
   ThreadId,
+  type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
@@ -13,6 +16,9 @@ import "~/index.css";
 import { SidebarThreadRow } from "../../components/sidebar/SidebarThreadRow";
 import { SharedTooltipProvider } from "../../components/ui/shared-tooltip";
 import { attachSidebarTree } from "../../lib/sidebarTree";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import { environmentShell } from "../../state/shell";
+import { threadFamilies } from "../../state/threads";
 import { makeThreadFixture } from "../../test-fixtures";
 import { act, fakeTimers, render } from "../../../test/render";
 import { SidebarSubagentBranch } from "./SidebarSubagentBranch";
@@ -60,7 +66,7 @@ interface HarnessProps {
   readonly hoverProbeEligibleById?: Readonly<Record<string, boolean>>;
   readonly activeThreadKey?: string | null;
   readonly activeSideThreadKey?: string | null;
-  readonly fetchThreadFamily: (
+  readonly fetchThreadFamily?: (
     ref: ScopedThreadRef,
   ) => Promise<ReadonlyArray<OrchestrationV2ThreadShell>>;
   readonly onThreadClick?: (ref: ScopedThreadRef) => void;
@@ -83,7 +89,7 @@ function SidebarBranchHarness(props: HarnessProps) {
           const expanded = branches.isExpanded(key);
           const loadState = branches.getBranchLoadState(key);
           return (
-            <div key={key}>
+            <div key={key} data-branch-loading={String(loadState.loading)}>
               <SidebarThreadRow
                 thread={parent}
                 variant="slim"
@@ -581,5 +587,169 @@ describe("SidebarSubagentBranch and useSubagentBranches", () => {
     );
 
     expect(screen.container.textContent).not.toContain("Will archive");
+  });
+
+  it("drops cached family entries from a previous snapshot generation when generation increments", async () => {
+    using stack = new DisposableStack();
+    stack.use(clearStorageGuard());
+
+    const parent = makeTestThread({ id: "parent-gen", title: "Generation parent" });
+    const staleChild = makeTestThread({
+      id: "sub-stale-gen",
+      title: "Subagent: Stale from gen 1",
+      parentThreadId: "parent-gen",
+      relationshipToParent: "subagent",
+      status: "completed",
+    });
+
+    const shellStateAtom = Atom.make({
+      generation: 1,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    const familyResultAtom = Atom.make<
+      AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>
+    >(
+      AsyncResult.success({
+        snapshotSequence: 1,
+        threads: [staleChild.source],
+      } as OrchestrationV2ThreadFamily),
+    );
+
+    const stateSpy = vi
+      .spyOn(environmentShell, "stateValueAtom")
+      .mockReturnValue(shellStateAtom as ReturnType<typeof environmentShell.stateValueAtom>);
+    const mountSpy = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+    const familyAtomSpy = vi
+      .spyOn(threadFamilies, "familyAtom")
+      .mockReturnValue(familyResultAtom as ReturnType<typeof threadFamilies.familyAtom>);
+    stack.defer(() => {
+      stateSpy.mockRestore();
+      mountSpy.mockRestore();
+      familyAtomSpy.mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarBranchHarness parents={[parent]} allThreads={[parent, staleChild]} />,
+    );
+
+    const toggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-branch-toggle="true"]',
+    )!;
+    await userEvent.click(toggle);
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Stale from gen 1");
+    });
+
+    // Collapse the branch so its live subscription is released, leaving the gen-1 cache entry behind.
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+    // Authoritative snapshot lands with generation: 2, cleared removedAt, and the subagent deleted.
+    appAtomRegistry.set(shellStateAtom, {
+      generation: 2,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    appAtomRegistry.set(
+      familyResultAtom,
+      AsyncResult.success({
+        snapshotSequence: 1,
+        threads: [],
+      } as OrchestrationV2ThreadFamily),
+    );
+
+    await screen.rerender(<SidebarBranchHarness parents={[parent]} allThreads={[parent]} />);
+
+    // Cached gen-1 subagent must not appear in the index or keep the branch chevron alive.
+    expect(screen.container.querySelector('[data-sidebar-branch-toggle="true"]')).toBeNull();
+    expect(screen.container.textContent).not.toContain("Stale from gen 1");
+  });
+
+  it("allows re-expanding a branch after collapsing while the first getThreadFamily request is still pending", async () => {
+    using stack = new DisposableStack();
+    stack.use(clearStorageGuard());
+
+    const parent = makeTestThread({ id: "parent-cancel", title: "Cancel-in-flight parent" });
+    const liveChild = makeTestThread({
+      id: "sub-live-cancel",
+      title: "Subagent: Live trigger",
+      parentThreadId: "parent-cancel",
+      relationshipToParent: "subagent",
+      activityRunStatus: "running",
+    });
+    const historicalChild = makeTestThread({
+      id: "sub-hist-cancel",
+      title: "Subagent: Loaded on re-expand",
+      parentThreadId: "parent-cancel",
+      relationshipToParent: "subagent",
+      status: "completed",
+    });
+
+    const shellStateAtom = Atom.make({
+      generation: 1,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    const familyResultAtom = Atom.make<
+      AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>
+    >(AsyncResult.initial(true));
+
+    const stateSpy = vi
+      .spyOn(environmentShell, "stateValueAtom")
+      .mockReturnValue(shellStateAtom as ReturnType<typeof environmentShell.stateValueAtom>);
+    const mountSpy = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+    const familyAtomSpy = vi
+      .spyOn(threadFamilies, "familyAtom")
+      .mockReturnValue(familyResultAtom as ReturnType<typeof threadFamilies.familyAtom>);
+    stack.defer(() => {
+      stateSpy.mockRestore();
+      mountSpy.mockRestore();
+      familyAtomSpy.mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarBranchHarness parents={[parent]} allThreads={[parent, liveChild]} />,
+    );
+
+    const toggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-branch-toggle="true"]',
+    )!;
+    const branchWrapper = screen.container.querySelector<HTMLElement>("[data-branch-loading]")!;
+
+    // 1. Expand while familyAtom is still pending.
+    await userEvent.click(toggle);
+    await vi.waitFor(() => {
+      expect(branchWrapper.getAttribute("data-branch-loading")).toBe("true");
+    });
+    expect(mountSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Collapse BEFORE the first getThreadFamily resolves: loading resets and in-flight key clears.
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await vi.waitFor(() => {
+      expect(branchWrapper.getAttribute("data-branch-loading")).toBe("false");
+    });
+
+    // 3. Re-expand: must not be stuck in inFlightKeysRef; must mount/subscribe again.
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    await vi.waitFor(() => {
+      expect(branchWrapper.getAttribute("data-branch-loading")).toBe("true");
+    });
+    expect(mountSpy).toHaveBeenCalledTimes(2);
+
+    // 4. Resolve getThreadFamily: loading clears and historical subagent renders.
+    await act(() => {
+      appAtomRegistry.set(
+        familyResultAtom,
+        AsyncResult.success({
+          snapshotSequence: 1,
+          threads: [liveChild.source, historicalChild.source],
+        } as OrchestrationV2ThreadFamily),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(branchWrapper.getAttribute("data-branch-loading")).toBe("false");
+      expect(screen.container.textContent).toContain("Loaded on re-expand");
+    });
   });
 });

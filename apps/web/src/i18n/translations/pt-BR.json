@@ -13288,5 +13288,17 @@
   "5fa1bf9356566f49": "Abra o chat de onde veio esta captura e tente novamente.",
   "fe58cbefbe807434": "Tente novamente ou remova os uploads de arquivos que falharam antes de guardar este prompt",
   "987dc6b9898eff50": "Execução do fluxo de trabalho",
-  "cc33fdbe7deb587e": "Selecione uma execução primeiro"
+  "cc33fdbe7deb587e": "Selecione uma execução primeiro",
+  "7d706f75ffbb3bf7": "Agrupar por data: ativado",
+  "dcbbb041c6e53577": "Agrupar por data",
+  "8b51af1538865374": "Recolher subagentes",
+  "73618a7d7e030b6c": "Expandir subagentes",
+  "25f547c5f38d083b": "Hoje",
+  "4ce330d2b8d2e2f2": "Ontem",
+  "246a38bb3b5161b5": "Anteriores",
+  "52208043531f27eb": "Mostrar mais antigos ({count})",
+  "10f8728416748386": "Threads de subagentes",
+  "4a38903b3ffc7e64": "Carregando subagentes…",
+  "bb587c71ad619254": "Não foi possível carregar os subagentes",
+  "eec3d780f363a369": "Falha ao carregar os subagentes"
 }

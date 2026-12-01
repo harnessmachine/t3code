@@ -553,6 +553,8 @@ export function sidebarCardHeightRem(input: {
 // re-renders every row and marker on each sidebar update.
 export const SIDEBAR_SORTABLE_DRAG_DISABLED = { draggable: true } as const;
 const SIDEBAR_SORTABLE_DRAG_ENABLED = { draggable: false } as const;
+const SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_DISABLED = { draggable: true, droppable: true } as const;
+const SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_ENABLED = { draggable: false, droppable: true } as const;
 
 // Takes the row's props rather than a render function: a closure from the
 // sidebar body is new on every sidebar render, which rebuilt the bag and
@@ -561,18 +563,29 @@ export function SortableThreadRow(
   props: Omit<SidebarThreadRowProps, "sortable"> & {
     sortableId: string;
     sortableDisabled: boolean;
+    droppableDisabled?: boolean;
     contextDrag: boolean;
   },
 ) {
-  const { sortableId, sortableDisabled, contextDrag, ...rowProps } = props;
+  const {
+    sortableId,
+    sortableDisabled,
+    droppableDisabled = false,
+    contextDrag,
+    ...rowProps
+  } = props;
   const canOperateThread = useEnvironmentScope(
     rowProps.thread.environmentId,
     AuthOrchestrationOperateScope,
   );
+  const dragDisabled = sortableDisabled || !canOperateThread;
   const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: sortableId,
-    disabled:
-      sortableDisabled || !canOperateThread
+    disabled: droppableDisabled
+      ? dragDisabled
+        ? SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_DISABLED
+        : SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_ENABLED
+      : dragDisabled
         ? SIDEBAR_SORTABLE_DRAG_DISABLED
         : SIDEBAR_SORTABLE_DRAG_ENABLED,
     animateLayoutChanges: animateSidebarLayoutChanges,

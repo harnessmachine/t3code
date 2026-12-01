@@ -13296,5 +13296,17 @@
   "5fa1bf9356566f49": "Open the chat this capture came from and try again.",
   "fe58cbefbe807434": "Retry or remove failed file uploads before stashing this prompt",
   "987dc6b9898eff50": "Workflow run",
-  "cc33fdbe7deb587e": "Select a run first"
+  "cc33fdbe7deb587e": "Select a run first",
+  "7d706f75ffbb3bf7": "Group by date: on",
+  "dcbbb041c6e53577": "Group by date",
+  "8b51af1538865374": "Collapse subagents",
+  "73618a7d7e030b6c": "Expand subagents",
+  "25f547c5f38d083b": "Today",
+  "4ce330d2b8d2e2f2": "Yesterday",
+  "246a38bb3b5161b5": "Earlier",
+  "52208043531f27eb": "Show older ({count})",
+  "10f8728416748386": "Subagent threads",
+  "4a38903b3ffc7e64": "Loading subagents…",
+  "bb587c71ad619254": "Could not load subagents",
+  "eec3d780f363a369": "Failed to load subagents"
 }
