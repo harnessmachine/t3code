@@ -9,6 +9,7 @@ import { AppRoot } from "~/AppRoot";
 // The thread route loads ChatView lazily; its first transform would eat the test's timeout.
 import "~/components/ChatView";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { SIDEBAR_DATE_MODE_KEY } from "~/custom-shell/storage";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import {
@@ -46,6 +47,18 @@ vi.mock(import("~/state/server"), async (original) => {
 });
 
 it("leaves thread shortcuts and their hints to the preview when their rules exclude it", async () => {
+  // Upstream test uses threadWithHistory fixtures with fixed 2026-01-01 timestamps (> 4 days old).
+  const previousDateMode = window.localStorage.getItem(SIDEBAR_DATE_MODE_KEY);
+  window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, "false");
+  using _restoreDateMode = {
+    [Symbol.dispose]: () => {
+      if (previousDateMode === null) {
+        window.localStorage.removeItem(SIDEBAR_DATE_MODE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, previousDateMode);
+      }
+    },
+  };
   const [first, second] = [threadWithHistory("thread-a", 1), threadWithHistory("thread-b", 1)];
   using _environment = installFakeEnvironment([first, second]);
   using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
@@ -103,6 +116,18 @@ it("leaves thread shortcuts and their hints to the preview when their rules excl
 });
 
 it("waits on thread navigation shortcuts while a confirmation dialog is open", async () => {
+  // Upstream test uses threadWithHistory fixtures with fixed 2026-01-01 timestamps (> 4 days old).
+  const previousDateMode = window.localStorage.getItem(SIDEBAR_DATE_MODE_KEY);
+  window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, "false");
+  using _restoreDateMode = {
+    [Symbol.dispose]: () => {
+      if (previousDateMode === null) {
+        window.localStorage.removeItem(SIDEBAR_DATE_MODE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, previousDateMode);
+      }
+    },
+  };
   const [first, second] = [threadWithHistory("thread-a", 1), threadWithHistory("thread-b", 1)];
   using _environment = installFakeEnvironment([first, second]);
   using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
