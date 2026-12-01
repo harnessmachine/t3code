@@ -752,4 +752,91 @@ describe("SidebarSubagentBranch and useSubagentBranches", () => {
       expect(screen.container.textContent).toContain("Loaded on re-expand");
     });
   });
+
+  it("restores live family subscription on re-expand so subsequent snapshot generation updates refresh history", async () => {
+    using stack = new DisposableStack();
+    stack.use(clearStorageGuard());
+
+    const parent = makeTestThread({ id: "parent-reexpand-gen", title: "Re-expand gen parent" });
+    const gen1Child = makeTestThread({
+      id: "sub-gen1-live",
+      title: "Subagent: Gen 1 child",
+      parentThreadId: "parent-reexpand-gen",
+      relationshipToParent: "subagent",
+      activityRunStatus: "running",
+    });
+    const gen2Child = makeTestThread({
+      id: "sub-gen2-hist",
+      title: "Subagent: Fresh from gen 2",
+      parentThreadId: "parent-reexpand-gen",
+      relationshipToParent: "subagent",
+      status: "completed",
+    });
+
+    const shellStateAtom = Atom.make({
+      generation: 1,
+      removedAt: new Map<ThreadId, number>(),
+    } as unknown as EnvironmentShellState);
+    const familyResultAtom = Atom.make<
+      AsyncResult.AsyncResult<OrchestrationV2ThreadFamily, unknown>
+    >(
+      AsyncResult.success({
+        snapshotSequence: 1,
+        threads: [gen1Child.source],
+      } as OrchestrationV2ThreadFamily),
+    );
+
+    const stateSpy = vi
+      .spyOn(environmentShell, "stateValueAtom")
+      .mockReturnValue(shellStateAtom as ReturnType<typeof environmentShell.stateValueAtom>);
+    const mountSpy = vi.spyOn(threadFamilies, "mount").mockReturnValue(() => {});
+    const familyAtomSpy = vi
+      .spyOn(threadFamilies, "familyAtom")
+      .mockReturnValue(familyResultAtom as ReturnType<typeof threadFamilies.familyAtom>);
+    stack.defer(() => {
+      stateSpy.mockRestore();
+      mountSpy.mockRestore();
+      familyAtomSpy.mockRestore();
+    });
+
+    await using screen = await render(
+      <SidebarBranchHarness parents={[parent]} allThreads={[parent, gen1Child]} />,
+    );
+
+    const toggle = screen.container.querySelector<HTMLButtonElement>(
+      '[data-sidebar-branch-toggle="true"]',
+    )!;
+
+    // 1. Expand at generation 1.
+    await userEvent.click(toggle);
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Gen 1 child");
+    });
+
+    // 2. Collapse (releases subscription) and immediately re-expand at generation 1.
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await userEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(mountSpy).toHaveBeenCalledTimes(2);
+
+    // 3. Authoritative snapshot bumps to generation 2 with updated family history.
+    await act(() => {
+      appAtomRegistry.set(shellStateAtom, {
+        generation: 2,
+        removedAt: new Map<ThreadId, number>(),
+      } as unknown as EnvironmentShellState);
+      appAtomRegistry.set(
+        familyResultAtom,
+        AsyncResult.success({
+          snapshotSequence: 1,
+          threads: [gen1Child.source, gen2Child.source],
+        } as OrchestrationV2ThreadFamily),
+      );
+    });
+
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain("Fresh from gen 2");
+    });
+  });
 });

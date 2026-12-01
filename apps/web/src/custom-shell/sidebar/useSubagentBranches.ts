@@ -268,7 +268,12 @@ export function useSubagentBranches(
       if (mode === "probe") {
         return;
       }
-    } else if (!forceRetry && loadedGenerationByKeyRef.current.get(key) === generation) {
+    } else if (
+      !forceRetry &&
+      loadedGenerationByKeyRef.current.get(key) === generation &&
+      (mode === "probe" ||
+        (familyUnsubscribesRef.current.has(key) && familyReleasesRef.current.has(key)))
+    ) {
       return;
     }
 

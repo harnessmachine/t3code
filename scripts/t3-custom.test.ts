@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as NetService from "@t3tools/shared/Net";
 import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -16,10 +17,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import {
   DEFAULT_BACKEND,
   PortConflictError,
+  createStaticServer,
   parseLoopbackHttpBackendUrl,
   resolveDesktopBackendPort,
   runCustomLauncher,
@@ -578,6 +581,107 @@ while true; do sleep 0.05; done
             "Launcher returned before Desktop child finished handling SIGTERM",
           );
           assert.equal(yield* fs.readFileString(exitedFile), "clean-exit");
+        }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
+  });
+
+  describe("streaming static assets", () => {
+    it.live(
+      "streams static files via fs.stream and stops reading when client disconnects early",
+      () =>
+        Effect.gen(function* () {
+          const baseFs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { distDir } = yield* createTempDistDir();
+          const wasmPath = path.join(distDir, "assets", "big.wasm");
+          yield* baseFs.writeFile(wasmPath, new Uint8Array(64));
+
+          const TOTAL_CHUNKS = 200;
+          const CHUNK_SIZE = 16_384;
+          let emittedChunks = 0;
+          let readFileCalls = 0;
+          const holdSecondChunk = yield* Deferred.make<void>();
+          const streamStopped = yield* Deferred.make<void>();
+
+          const streamingFs: FileSystem.FileSystem = {
+            ...baseFs,
+            stat: (targetPath) =>
+              targetPath === wasmPath
+                ? baseFs.stat(targetPath).pipe(
+                    Effect.map((info) => ({
+                      ...info,
+                      size: BigInt(TOTAL_CHUNKS * CHUNK_SIZE) as typeof info.size,
+                    })),
+                  )
+                : baseFs.stat(targetPath),
+            readFile: (targetPath) => {
+              if (targetPath === wasmPath) {
+                readFileCalls += 1;
+              }
+              return baseFs.readFile(targetPath);
+            },
+            stream: (targetPath, options) => {
+              if (targetPath !== wasmPath) {
+                return baseFs.stream(targetPath, options);
+              }
+              return Stream.range(1, TOTAL_CHUNKS).pipe(
+                Stream.mapEffect((index) =>
+                  Effect.gen(function* () {
+                    if (index > 1) {
+                      yield* Deferred.await(holdSecondChunk);
+                    }
+                    emittedChunks += 1;
+                    return new Uint8Array(CHUNK_SIZE).fill(0x41);
+                  }),
+                ),
+                Stream.ensuring(Deferred.succeed(streamStopped, undefined).pipe(Effect.ignore)),
+              );
+            },
+          };
+
+          const { server, closeServer } = createStaticServer(streamingFs, path, distDir, null);
+          yield* Effect.acquireRelease(
+            Effect.callback<void, Error>((resume) => {
+              server.once("error", (err) => resume(Effect.fail(err)));
+              server.listen(0, "127.0.0.1", () => resume(Effect.void));
+            }),
+            () => closeServer,
+          );
+
+          const address = server.address();
+          assert.isTrue(address !== null && typeof address === "object");
+          const port = (address as NodeNet.AddressInfo).port;
+
+          // Abort client right after receiving the first data chunk.
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const req = NodeHttp.get(`http://127.0.0.1:${port}/assets/big.wasm`, (res) => {
+                  res.once("data", () => {
+                    req.destroy();
+                    resolve();
+                  });
+                });
+                req.on("error", () => {
+                  resolve();
+                });
+                req.on("timeout", () => reject(new Error("timeout")));
+              }),
+          );
+
+          const stoppedInTime = yield* Deferred.await(streamStopped).pipe(
+            Effect.timeoutOption("1 second"),
+          );
+          assert.isTrue(
+            Option.isSome(stoppedInTime),
+            "Expected fs.stream to abort after disconnect",
+          );
+          assert.equal(readFileCalls, 0, "Expected static file transfer not to call fs.readFile");
+          assert.equal(
+            emittedChunks,
+            1,
+            `Expected streaming read to stop after chunk 1 on disconnect, emitted ${emittedChunks}/${TOTAL_CHUNKS}`,
+          );
         }).pipe(Effect.scoped, Effect.provide(TestLayer)),
     );
   });

@@ -17,6 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
@@ -388,6 +389,60 @@ function proxyWebSocketUpgrade(
   });
 }
 
+const writeChunkToResponse = (
+  res: NodeHttp.ServerResponse,
+  chunk: Uint8Array,
+): Effect.Effect<void> =>
+  Effect.callback<void>((resume) => {
+    if (res.destroyed || res.writableEnded) {
+      resume(Effect.void);
+      return;
+    }
+    const canContinue = res.write(chunk);
+    if (canContinue) {
+      resume(Effect.void);
+      return;
+    }
+    const onDone = () => {
+      cleanup();
+      resume(Effect.void);
+    };
+    const cleanup = () => {
+      res.off("drain", onDone);
+      res.off("close", onDone);
+      res.off("error", onDone);
+    };
+    res.once("drain", onDone);
+    res.once("close", onDone);
+    res.once("error", onDone);
+    return Effect.sync(cleanup);
+  });
+
+const awaitResponseDisconnect = (
+  req: NodeHttp.IncomingMessage,
+  res: NodeHttp.ServerResponse,
+): Effect.Effect<void> =>
+  Effect.callback<void>((resume) => {
+    if (res.destroyed || res.writableEnded || req.aborted) {
+      resume(Effect.void);
+      return;
+    }
+    const onDisconnect = () => {
+      if (res.writableFinished) return;
+      cleanup();
+      resume(Effect.void);
+    };
+    const cleanup = () => {
+      res.off("close", onDisconnect);
+      res.off("error", onDisconnect);
+      req.off("aborted", onDisconnect);
+    };
+    res.once("close", onDisconnect);
+    res.once("error", onDisconnect);
+    req.once("aborted", onDisconnect);
+    return Effect.sync(cleanup);
+  });
+
 const serveFileEffect = Effect.fn("t3Custom.serveFile")(function* (
   fs: FileSystem.FileSystem,
   path: Path.Path,
@@ -396,26 +451,30 @@ const serveFileEffect = Effect.fn("t3Custom.serveFile")(function* (
   filePath: string,
   statusCode = 200,
 ) {
+  const stat = yield* fs.stat(filePath);
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(statusCode, {
+    "Content-Type": getMimeType(path, filePath),
+    "Content-Length": String(stat.size),
+    "Cache-Control": "no-cache",
+  });
   if (req.method === "HEAD") {
-    const stat = yield* fs.stat(filePath);
-    if (res.destroyed || res.writableEnded) return;
-    res.writeHead(statusCode, {
-      "Content-Type": getMimeType(path, filePath),
-      "Content-Length": String(stat.size),
-      "Cache-Control": "no-cache",
-    });
     res.end();
     return;
   }
 
-  const content = yield* fs.readFile(filePath);
-  if (res.destroyed || res.writableEnded) return;
-  res.writeHead(statusCode, {
-    "Content-Type": getMimeType(path, filePath),
-    "Content-Length": content.byteLength,
-    "Cache-Control": "no-cache",
-  });
-  res.end(content);
+  const streamToResponse = fs.stream(filePath).pipe(
+    Stream.runForEach((chunk) => writeChunkToResponse(res, chunk)),
+    Effect.andThen(
+      Effect.sync(() => {
+        if (!res.destroyed && !res.writableEnded) {
+          res.end();
+        }
+      }),
+    ),
+  );
+
+  yield* Effect.raceFirst(streamToResponse, awaitResponseDisconnect(req, res));
 });
 
 const handleStaticRequest = Effect.fn("t3Custom.handleStaticRequest")(function* (
