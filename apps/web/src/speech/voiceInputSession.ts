@@ -25,6 +25,7 @@ import * as Schema from "effect/Schema";
 import { useEffect, useSyncExternalStore } from "react";
 
 import { toastManager } from "../components/ui/toast";
+import { createHexVoiceInputPlatform } from "../custom-shell/speech/createHexVoiceInputPlatform";
 import { chooseRecordingMicrophone } from "./browserMicrophones";
 import {
   createAppleSpeechVoiceInputPlatform,
@@ -79,9 +80,10 @@ export type VoiceInputSessionActivity = {
 };
 
 type SessionKey = {
-  /** Null is Apple Speech, which transcribes on this Mac without an environment. */
+  /** Null is local on-Mac speech (Apple Speech or Hex), which transcribes without an environment. */
   readonly prepared: PreparedConnection | null;
   readonly grantId: string;
+  readonly hex: boolean;
   readonly cloudProvider: CloudSpeechProvider | undefined;
   readonly cloudModel: CloudSpeechModelId | undefined;
 };
@@ -190,7 +192,9 @@ export class VoiceInputSession {
             if (!this.disposed) this.publishActivity({ ...this.activity, preview });
           },
         })
-      : createAppleSpeechVoiceInputPlatform(platformInput);
+      : key.hex
+        ? createHexVoiceInputPlatform(platformInput)
+        : createAppleSpeechVoiceInputPlatform(platformInput);
     const postProcess: NonNullable<VoiceInputControllerDependencies["postProcess"]> = (
       transcript,
       options,
@@ -381,6 +385,7 @@ function sameKey(session: VoiceInputSession, key: SessionKey): boolean {
   return (
     session.key.prepared === key.prepared &&
     session.key.grantId === key.grantId &&
+    session.key.hex === key.hex &&
     session.key.cloudProvider === key.cloudProvider &&
     session.key.cloudModel === key.cloudModel
   );
@@ -421,19 +426,21 @@ export function useRetainedVoiceInputSession(input: {
   readonly prepared: PreparedConnection | null;
   readonly grantId: string | null;
   readonly onDevice?: boolean | undefined;
+  readonly hex?: boolean | undefined;
   readonly cloudProvider?: CloudSpeechProvider | undefined;
   readonly cloudModel?: CloudSpeechModelId | undefined;
 }): VoiceInputSession | null {
   const { grantId, cloudProvider, cloudModel } = input;
+  const hex = input.hex === true;
   const prepared = input.onDevice ? null : input.prepared;
   const ready = (input.onDevice === true || prepared !== null) && grantId !== null;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- retains the shared recording session for this destination while mounted
   useEffect(() => {
     if (!ready || !grantId || typeof navigator === "undefined") return;
-    return retainVoiceInputSession({ prepared, grantId, cloudProvider, cloudModel });
-  }, [ready, prepared, grantId, cloudProvider, cloudModel]);
+    return retainVoiceInputSession({ prepared, grantId, hex, cloudProvider, cloudModel });
+  }, [ready, prepared, grantId, hex, cloudProvider, cloudModel]);
   return useSyncExternalStore(subscribeRegistry, () =>
-    ready && grantId ? findSession({ prepared, grantId, cloudProvider, cloudModel }) : null,
+    ready && grantId ? findSession({ prepared, grantId, hex, cloudProvider, cloudModel }) : null,
   );
 }
 

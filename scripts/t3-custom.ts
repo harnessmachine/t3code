@@ -2,6 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Serves apps/web/dist and proxies HTTP/WebSocket upgrades over Node HTTP/TCP sockets.
 import * as NodeHttp from "node:http";
 import * as NodeNet from "node:net";
+import * as NodeOS from "node:os";
 import type * as NodeStream from "node:stream";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -30,6 +31,425 @@ export const DEFAULT_APP_BIN = "/Applications/T3 Code (Beta).app/Contents/MacOS/
 
 const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+
+export const HEX_SPEECH_PREFIX = "/_t3-custom/speech/hex/";
+export const HEX_SPEECH_STATUS_PATH = "/_t3-custom/speech/hex/status";
+export const HEX_SPEECH_TRANSCRIBE_PATH = "/_t3-custom/speech/hex/transcribe";
+export const HEX_MAX_PCM_BYTES = 32 * 1024 * 1024;
+const HEX_STATUS_TIMEOUT_MS = 1_500;
+const HEX_TRANSCRIBE_TIMEOUT_MS = 60_000;
+const HEX_WAV_SAMPLE_RATE = 16_000;
+
+export interface HexSpeechServerOptions {
+  readonly configDir?: string | undefined;
+  readonly isPidAlive?: ((pid: number) => boolean) | undefined;
+  readonly statusTimeoutMs?: number | undefined;
+  readonly transcribeTimeoutMs?: number | undefined;
+  readonly maxPcmBytes?: number | undefined;
+}
+
+interface HexLocalConfig {
+  readonly port: number;
+  readonly token: string;
+  readonly pid: number;
+  readonly model: string | null;
+  readonly language: string | null;
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+export function encodeFloat32PcmToWav(
+  pcmBytes: Uint8Array,
+  sampleRate = HEX_WAV_SAMPLE_RATE,
+): Buffer {
+  const sampleCount = Math.floor(pcmBytes.byteLength / 4);
+  const dataByteLength = sampleCount * 2;
+  const wav = Buffer.allocUnsafe(44 + dataByteLength);
+
+  wav.write("RIFF", 0, 4, "ascii");
+  wav.writeUInt32LE(36 + dataByteLength, 4);
+  wav.write("WAVE", 8, 4, "ascii");
+  wav.write("fmt ", 12, 4, "ascii");
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36, 4, "ascii");
+  wav.writeUInt32LE(dataByteLength, 40);
+
+  const view = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, sampleCount * 4);
+  for (let i = 0; i < sampleCount; i += 1) {
+    const raw = view.getFloat32(i * 4, true);
+    const clamped = Number.isFinite(raw) ? Math.max(-1, Math.min(1, raw)) : 0;
+    const sample = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff);
+    wav.writeInt16LE(Math.max(-32_768, Math.min(32_767, sample)), 44 + i * 2);
+  }
+  return wav;
+}
+
+function isAllowedHexRequestOrigin(req: NodeHttp.IncomingMessage): boolean {
+  const hostHeader = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+  if (hostHeader.length > 0) {
+    try {
+      const parsedHost = new URL(`http://${hostHeader}`);
+      if (!LOOPBACK_HOSTNAMES.has(parsedHost.hostname.toLowerCase())) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (originHeader.length === 0) {
+    return true;
+  }
+
+  try {
+    const originUrl = new URL(originHeader);
+    if (originUrl.protocol !== "http:" && originUrl.protocol !== "https:") {
+      return false;
+    }
+    if (!LOOPBACK_HOSTNAMES.has(originUrl.hostname.toLowerCase())) {
+      return false;
+    }
+    if (hostHeader.length > 0 && originUrl.host.toLowerCase() !== hostHeader.toLowerCase()) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeJsonResponse(res: NodeHttp.ServerResponse, statusCode: number, body: unknown): void {
+  if (res.destroyed || res.writableEnded) return;
+  const payload = Buffer.from(JSON.stringify(body), "utf8");
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(payload.byteLength),
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+function normalizeHexLanguage(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === "auto") return null;
+  const base = trimmed.split("-")[0]?.trim() ?? "";
+  return base.length > 0 && base !== "auto" ? base : null;
+}
+
+const readHexLocalConfig = Effect.fn("t3Custom.readHexLocalConfig")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  configDir: string,
+) {
+  const apiRaw = yield* fs
+    .readFileString(path.join(configDir, "local-api.json"))
+    .pipe(Effect.option);
+  if (Option.isNone(apiRaw)) return null;
+
+  let parsedApi: unknown;
+  try {
+    parsedApi = JSON.parse(apiRaw.value);
+  } catch {
+    return null;
+  }
+  if (typeof parsedApi !== "object" || parsedApi === null) return null;
+
+  const record = parsedApi as Record<string, unknown>;
+  const port = record.port;
+  const token = record.token;
+  const pid = record.pid;
+  if (
+    typeof port !== "number" ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > MAX_TCP_PORT ||
+    typeof token !== "string" ||
+    token.trim().length === 0 ||
+    typeof pid !== "number" ||
+    !Number.isInteger(pid) ||
+    pid <= 0
+  ) {
+    return null;
+  }
+
+  let model: string | null = null;
+  let language: string | null = null;
+  const settingsRaw = yield* fs
+    .readFileString(path.join(configDir, "settings.json"))
+    .pipe(Effect.option);
+  if (Option.isSome(settingsRaw)) {
+    try {
+      const parsedSettings = JSON.parse(settingsRaw.value) as Record<string, unknown>;
+      const transcription =
+        typeof parsedSettings.transcription === "object" && parsedSettings.transcription !== null
+          ? (parsedSettings.transcription as Record<string, unknown>)
+          : null;
+      if (typeof transcription?.model === "string" && transcription.model.trim().length > 0) {
+        model = transcription.model.trim();
+      }
+      if (typeof transcription?.language === "string" && transcription.language.trim().length > 0) {
+        language = transcription.language.trim();
+      }
+    } catch {
+      // Ignore malformed settings.json; status/transcribe can still work without defaults.
+    }
+  }
+
+  return {
+    port,
+    token,
+    pid,
+    model,
+    language,
+  } satisfies HexLocalConfig;
+});
+
+function readRequestBodyWithLimit(
+  req: NodeHttp.IncomingMessage,
+  maxBytes: number,
+): Promise<
+  { readonly ok: true; readonly body: Buffer } | { readonly ok: false; readonly status: 413 }
+> {
+  return new Promise((resolve, reject) => {
+    const contentLengthHeader = req.headers["content-length"];
+    if (typeof contentLengthHeader === "string") {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        req.resume();
+        resolve({ ok: false, status: 413 });
+        return;
+      }
+    }
+
+    const chunks: Array<Buffer> = [];
+    let total = 0;
+    let settled = false;
+
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        req.resume();
+        resolve({ ok: false, status: 413 });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve({ ok: true, body: Buffer.concat(chunks, total) });
+    });
+    req.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+    req.on("aborted", () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("Request aborted"));
+    });
+  });
+}
+
+function extractHexTranscriptText(rawBody: string, contentType: string | null): string | null {
+  if (contentType?.toLowerCase().includes("application/json") || rawBody.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+      if (typeof parsed.text === "string") return parsed.text;
+      if (typeof parsed.transcript === "string") return parsed.transcript;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return rawBody.trim();
+}
+
+const handleHexSpeechRequest = Effect.fn("t3Custom.handleHexSpeechRequest")(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  req: NodeHttp.IncomingMessage,
+  res: NodeHttp.ServerResponse,
+  requestUrl: URL,
+  options?: HexSpeechServerOptions | undefined,
+) {
+  if (!isAllowedHexRequestOrigin(req)) {
+    writeJsonResponse(res, 403, { error: "Forbidden origin" });
+    return;
+  }
+
+  const configDir =
+    options?.configDir ?? path.join(NodeOS.homedir(), "Library", "Application Support", "hex");
+  const isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
+  const statusTimeoutMs = options?.statusTimeoutMs ?? HEX_STATUS_TIMEOUT_MS;
+  const transcribeTimeoutMs = options?.transcribeTimeoutMs ?? HEX_TRANSCRIBE_TIMEOUT_MS;
+  const maxPcmBytes = options?.maxPcmBytes ?? HEX_MAX_PCM_BYTES;
+
+  if (requestUrl.pathname === HEX_SPEECH_STATUS_PATH) {
+    if (req.method !== "GET") {
+      writeJsonResponse(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+    const config = yield* readHexLocalConfig(fs, path, configDir);
+    if (!config || !isPidAlive(config.pid)) {
+      writeJsonResponse(res, 200, {
+        available: false,
+        model: config?.model ?? null,
+        language: config?.language ?? null,
+      });
+      return;
+    }
+
+    const available = yield* Effect.tryPromise({
+      try: async () => {
+        const response = await fetch(`http://127.0.0.1:${config.port}/models`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${config.token}` },
+          signal: AbortSignal.timeout(statusTimeoutMs),
+        });
+        return response.ok;
+      },
+      catch: () => false,
+    }).pipe(Effect.catch(() => Effect.succeed(false)));
+
+    writeJsonResponse(res, 200, {
+      available,
+      model: config.model,
+      language: config.language,
+    });
+    return;
+  }
+
+  if (requestUrl.pathname === HEX_SPEECH_TRANSCRIBE_PATH) {
+    if (req.method !== "POST") {
+      writeJsonResponse(res, 405, { error: "Method Not Allowed" });
+      return;
+    }
+
+    const bodyResult = yield* Effect.tryPromise({
+      try: () => readRequestBodyWithLimit(req, maxPcmBytes),
+      catch: (error) => error,
+    }).pipe(Effect.option);
+    if (Option.isNone(bodyResult)) {
+      if (!res.destroyed && !res.writableEnded) {
+        writeJsonResponse(res, 400, { error: "Could not read audio body." });
+      }
+      return;
+    }
+    if (!bodyResult.value.ok) {
+      writeJsonResponse(res, 413, { error: "Audio payload exceeds 32 MiB limit." });
+      return;
+    }
+    const pcmBuffer = bodyResult.value.body;
+    if (pcmBuffer.byteLength < 4) {
+      writeJsonResponse(res, 400, { error: "Audio payload is empty." });
+      return;
+    }
+
+    const config = yield* readHexLocalConfig(fs, path, configDir);
+    if (!config || !isPidAlive(config.pid)) {
+      writeJsonResponse(res, 503, {
+        error: "Hex is not running on this Mac. Open Hex and try again.",
+      });
+      return;
+    }
+
+    const wav = encodeFloat32PcmToWav(pcmBuffer, HEX_WAV_SAMPLE_RATE);
+    const upstreamUrl = new URL(`http://127.0.0.1:${config.port}/transcriptions`);
+    if (config.model) {
+      upstreamUrl.searchParams.set("model", config.model);
+    }
+    const language =
+      normalizeHexLanguage(requestUrl.searchParams.get("language")) ??
+      normalizeHexLanguage(config.language);
+    if (language) {
+      upstreamUrl.searchParams.set("language", language);
+    }
+
+    const abortController = new AbortController();
+    const onDisconnect = () => abortController.abort();
+    req.once("aborted", onDisconnect);
+    res.once("close", onDisconnect);
+
+    try {
+      const upstream = yield* Effect.tryPromise({
+        try: async () => {
+          const response = await fetch(upstreamUrl, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${config.token}`,
+              "Content-Type": "audio/wav",
+              "Content-Length": String(wav.byteLength),
+            },
+            body: new Uint8Array(wav.buffer, wav.byteOffset, wav.byteLength),
+            signal: AbortSignal.any([
+              abortController.signal,
+              AbortSignal.timeout(transcribeTimeoutMs),
+            ]),
+          });
+          const text = await response.text();
+          return {
+            ok: response.ok,
+            status: response.status,
+            contentType: response.headers.get("content-type"),
+            text,
+          };
+        },
+        catch: (error) => error,
+      }).pipe(Effect.option);
+
+      if (abortController.signal.aborted) {
+        return;
+      }
+      if (Option.isNone(upstream)) {
+        writeJsonResponse(res, 503, {
+          error: "Could not reach Hex on this Mac. Make sure Hex is running.",
+        });
+        return;
+      }
+      if (!upstream.value.ok) {
+        const status = upstream.value.status === 503 ? 503 : 502;
+        writeJsonResponse(res, status, {
+          error: `Hex transcription failed (HTTP ${upstream.value.status}).`,
+        });
+        return;
+      }
+      const transcript = extractHexTranscriptText(upstream.value.text, upstream.value.contentType);
+      if (transcript === null) {
+        writeJsonResponse(res, 502, {
+          error: "Hex returned an unexpected transcription response.",
+        });
+        return;
+      }
+      writeJsonResponse(res, 200, { text: transcript });
+    } finally {
+      req.off("aborted", onDisconnect);
+      res.off("close", onDisconnect);
+    }
+    return;
+  }
+
+  writeJsonResponse(res, 404, { error: "Not Found" });
+});
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   ".css": "text/css; charset=utf-8",
@@ -555,6 +975,7 @@ export function createStaticServer(
   path: Path.Path,
   distDir: string,
   proxyTarget: URL | null,
+  hexSpeech?: HexSpeechServerOptions | undefined,
 ): {
   readonly server: NodeHttp.Server;
   readonly closeServer: Effect.Effect<void>;
@@ -563,6 +984,24 @@ export function createStaticServer(
   const server = NodeHttp.createServer((req, res) => {
     const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const pathname = requestUrl.pathname;
+
+    if (pathname.startsWith(HEX_SPEECH_PREFIX)) {
+      void Effect.runPromise(
+        handleHexSpeechRequest(fs, path, req, res, requestUrl, hexSpeech).pipe(
+          Effect.catchCause(() =>
+            Effect.sync(() => {
+              if (res.destroyed) return;
+              if (res.headersSent) {
+                res.destroy();
+              } else if (!res.writableEnded) {
+                writeJsonResponse(res, 500, { error: "Internal Server Error" });
+              }
+            }),
+          ),
+        ),
+      );
+      return;
+    }
 
     if (proxyTarget && isDevProxiedPath(pathname)) {
       proxyHttpRequest(req, res, proxyTarget);
@@ -629,6 +1068,7 @@ export const startStaticServer = Effect.fn("t3Custom.startStaticServer")(functio
   readonly host: string;
   readonly port: number;
   readonly proxyTarget: URL | null;
+  readonly hexSpeech?: HexSpeechServerOptions | undefined;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -647,6 +1087,7 @@ export const startStaticServer = Effect.fn("t3Custom.startStaticServer")(functio
         path,
         input.distDir,
         input.proxyTarget,
+        input.hexSpeech,
       );
       const onError = (error: Error) => {
         resume(

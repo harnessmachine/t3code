@@ -33,10 +33,11 @@ import {
 } from "../hooks/useSettings";
 import { useEnvironment } from "../state/environments";
 import { useEnvironmentScope, usePreparedConnection } from "../state/session";
+import { HEX_SPEECH_LABEL, useHexSpeechStatus } from "../custom-shell/speech/hexSpeech";
 import { useAppleSpeechLocales } from "./appleSpeech";
 import { preferredSpeechLanguages } from "./preferredSpeechLanguages";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
-import { useAudioChoice } from "./voiceConsent";
+import { HEX_AUTO_GRANT_ID, useAudioChoice } from "./voiceConsent";
 import {
   IDLE_VOICE_STATE,
   presentVoiceOwner,
@@ -126,9 +127,12 @@ export function useVoiceTranscriptionDestination() {
   const choice = useAudioChoice();
   const grant = choice === "off" ? null : choice;
   const appleSpeechAvailable = useAppleSpeechLocales().length > 0;
+  const hexAvailable = useHexSpeechStatus().available;
+  const autoHex = hydrated && choice === null && hexAvailable;
+  const hex = autoHex || (hydrated && grant?.destination.kind === "hex");
   const device = hydrated && grant?.destination.kind === "device";
   const environmentId =
-    hydrated && grant && grant.destination.kind !== "device"
+    hydrated && grant && grant.destination.kind !== "device" && grant.destination.kind !== "hex"
       ? grant.destination.environmentId
       : null;
   const environment = useEnvironment(environmentId);
@@ -142,20 +146,23 @@ export function useVoiceTranscriptionDestination() {
       provider ? "cloudVoiceTranscription" : "voiceTranscription"
     ] === true;
   return {
-    ...(hydrated && choice === null ? { offerFirstRunSetup: true } : {}),
+    ...(hydrated && choice === null && !autoHex ? { offerFirstRunSetup: true } : {}),
     environmentId,
     ...(device ? { device: true, onDevice: appleSpeechAvailable } : {}),
+    ...(hex ? { hex: true, onDevice: hexAvailable } : {}),
     ...(provider ? { cloudProvider: provider } : {}),
     ...(model ? { cloudModel: model } : {}),
-    grantId: grant?.id ?? null,
-    label: device
-      ? APPLE_SPEECH_LABEL
-      : provider && environment
-        ? gt("{provider} via {environment}", {
-            provider: CLOUD_SPEECH_LABELS[provider],
-            environment: environment.label,
-          })
-        : (environment?.label ?? null),
+    grantId: autoHex ? HEX_AUTO_GRANT_ID : (grant?.id ?? null),
+    label: hex
+      ? HEX_SPEECH_LABEL
+      : device
+        ? APPLE_SPEECH_LABEL
+        : provider && environment
+          ? gt("{provider} via {environment}", {
+              provider: CLOUD_SPEECH_LABELS[provider],
+              environment: environment.label,
+            })
+          : (environment?.label ?? null),
     prepared: supported && canDictate ? connection : null,
   };
 }
@@ -165,6 +172,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
   const destination = useVoiceTranscriptionDestination();
   const prepared = destination.prepared;
   const onDevice = destination.onDevice === true;
+  const hex = destination.hex === true;
   const grantId = destination.grantId;
   const cloudProvider = destination.cloudProvider;
   const cloudModel = destination.cloudModel;
@@ -206,6 +214,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     prepared,
     grantId,
     onDevice,
+    hex,
     cloudProvider,
     cloudModel,
   });

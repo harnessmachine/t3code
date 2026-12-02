@@ -45,17 +45,17 @@ function SidebarSubagentRow(props: SidebarSubagentRowProps) {
   const handleClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     if (event.metaKey || event.ctrlKey) {
-      onOpenMain(node.thread);
+      onOpenSide(node.thread);
       return;
     }
-    onOpenSide(node.thread);
+    onOpenMain(node.thread);
   };
 
   const handleAuxClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
     if (event.button !== 1) return;
     event.preventDefault();
     event.stopPropagation();
-    onOpenMain(node.thread);
+    onOpenSide(node.thread);
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
@@ -63,10 +63,10 @@ function SidebarSubagentRow(props: SidebarSubagentRowProps) {
     event.preventDefault();
     event.stopPropagation();
     if (event.metaKey || event.ctrlKey) {
-      onOpenMain(node.thread);
+      onOpenSide(node.thread);
       return;
     }
-    onOpenSide(node.thread);
+    onOpenMain(node.thread);
   };
 
   return (

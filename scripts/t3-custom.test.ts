@@ -21,8 +21,11 @@ import * as Stream from "effect/Stream";
 
 import {
   DEFAULT_BACKEND,
+  HEX_SPEECH_STATUS_PATH,
+  HEX_SPEECH_TRANSCRIBE_PATH,
   PortConflictError,
   createStaticServer,
+  encodeFloat32PcmToWav,
   parseLoopbackHttpBackendUrl,
   resolveDesktopBackendPort,
   runCustomLauncher,
@@ -757,6 +760,243 @@ while true; do sleep 0.05; done
             1,
             `Expected streaming read to stop after chunk 1 on disconnect, emitted ${emittedChunks}/${TOTAL_CHUNKS}`,
           );
+        }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
+  });
+
+  describe("Hex local speech routes", () => {
+    it("encodes 16 kHz mono Float32 PCM into a valid 44-byte RIFF/WAVE 16-bit PCM buffer", () => {
+      const samples = new Float32Array([-1.5, -1, 0, 0.5, 1, 1.5, Number.NaN]);
+      const pcm = new Uint8Array(samples.buffer);
+      const wav = encodeFloat32PcmToWav(pcm, 16_000);
+
+      expect(wav.byteLength).toBe(44 + samples.length * 2);
+      expect(wav.toString("ascii", 0, 4)).toBe("RIFF");
+      expect(wav.readUInt32LE(4)).toBe(36 + samples.length * 2);
+      expect(wav.toString("ascii", 8, 12)).toBe("WAVE");
+      expect(wav.toString("ascii", 12, 16)).toBe("fmt ");
+      expect(wav.readUInt32LE(16)).toBe(16);
+      expect(wav.readUInt16LE(20)).toBe(1);
+      expect(wav.readUInt16LE(22)).toBe(1);
+      expect(wav.readUInt32LE(24)).toBe(16_000);
+      expect(wav.readUInt32LE(28)).toBe(32_000);
+      expect(wav.readUInt16LE(32)).toBe(2);
+      expect(wav.readUInt16LE(34)).toBe(16);
+      expect(wav.toString("ascii", 36, 40)).toBe("data");
+      expect(wav.readUInt32LE(40)).toBe(samples.length * 2);
+
+      expect(wav.readInt16LE(44)).toBe(-32_768);
+      expect(wav.readInt16LE(46)).toBe(-32_768);
+      expect(wav.readInt16LE(48)).toBe(0);
+      expect(wav.readInt16LE(50)).toBe(16_384);
+      expect(wav.readInt16LE(52)).toBe(32_767);
+      expect(wav.readInt16LE(54)).toBe(32_767);
+      expect(wav.readInt16LE(56)).toBe(0);
+    });
+
+    it.effect(
+      "serves /status with mock Hex without leaking token and transcribes PCM via WAV",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const { distDir } = yield* createTempDistDir();
+          const hexDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-custom-hex-" });
+          const secretToken = "hex-super-secret-token-xyz";
+
+          const receivedHexRequests: Array<{
+            readonly method: string;
+            readonly url: string;
+            readonly auth: string | undefined;
+            readonly contentType: string | undefined;
+            readonly body: Buffer;
+          }> = [];
+
+          const mockHex = yield* Effect.acquireRelease(
+            Effect.callback<{ readonly server: NodeHttp.Server; readonly port: number }, Error>(
+              (resume) => {
+                const server = NodeHttp.createServer((req, res) => {
+                  const chunks: Array<Buffer> = [];
+                  req.on("data", (chunk: Buffer) => chunks.push(chunk));
+                  req.on("end", () => {
+                    const body = Buffer.concat(chunks);
+                    receivedHexRequests.push({
+                      method: req.method ?? "GET",
+                      url: req.url ?? "/",
+                      auth: req.headers.authorization,
+                      contentType: req.headers["content-type"],
+                      body,
+                    });
+                    if (req.headers.authorization !== `Bearer ${secretToken}`) {
+                      res.writeHead(401, { "Content-Type": "application/json" });
+                      res.end(JSON.stringify({ error: "unauthorized" }));
+                      return;
+                    }
+                    if (req.url === "/models") {
+                      res.writeHead(200, { "Content-Type": "application/json" });
+                      res.end(JSON.stringify([{ id: "gigaam_v3", installed: true }]));
+                      return;
+                    }
+                    if (req.url?.startsWith("/transcriptions")) {
+                      res.writeHead(200, { "Content-Type": "application/json" });
+                      res.end(JSON.stringify({ text: "Привет мир" }));
+                      return;
+                    }
+                    res.writeHead(404);
+                    res.end();
+                  });
+                });
+                server.once("error", (err) => resume(Effect.fail(err)));
+                server.listen(0, "127.0.0.1", () => {
+                  const addr = server.address() as NodeNet.AddressInfo;
+                  resume(Effect.succeed({ server, port: addr.port }));
+                });
+              },
+            ),
+            ({ server }) =>
+              Effect.callback<void>((resume) => {
+                server.closeIdleConnections?.();
+                server.closeAllConnections?.();
+                server.close(() => resume(Effect.void));
+              }),
+          );
+
+          yield* fs.writeFileString(
+            path.join(hexDir, "local-api.json"),
+            JSON.stringify({
+              port: mockHex.port,
+              token: secretToken,
+              apiVersion: "2",
+              pid: process.pid,
+            }),
+          );
+          yield* fs.writeFileString(
+            path.join(hexDir, "settings.json"),
+            JSON.stringify({
+              transcription: { model: "gigaam_v3", language: "ru" },
+            }),
+          );
+
+          const staticServer = yield* startStaticServer({
+            distDir,
+            host: "127.0.0.1",
+            port: 0,
+            proxyTarget: null,
+            hexSpeech: {
+              configDir: hexDir,
+              isPidAlive: () => true,
+              maxPcmBytes: 1024,
+            },
+          });
+
+          // 1. /status returns available:true and never leaks token
+          const statusRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_STATUS_PATH}`),
+          );
+          expect(statusRes.status).toBe(200);
+          const statusRaw = yield* Effect.promise(() => statusRes.text());
+          expect(statusRaw).not.toContain(secretToken);
+          const statusJson = JSON.parse(statusRaw) as Record<string, unknown>;
+          expect(statusJson).toEqual({
+            available: true,
+            model: "gigaam_v3",
+            language: "ru",
+          });
+
+          // 2. /transcribe sends WAV to Hex and returns { text }
+          const pcmSamples = new Float32Array([0.1, -0.2, 0.3, -0.4]);
+          const transcribeRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_TRANSCRIBE_PATH}?language=ru-RU`, {
+              method: "POST",
+              headers: {
+                Origin: staticServer.url,
+                "Content-Type": "application/octet-stream",
+              },
+              body: new Uint8Array(pcmSamples.buffer),
+            }),
+          );
+          expect(transcribeRes.status).toBe(200);
+          expect(yield* Effect.promise(() => transcribeRes.json())).toEqual({
+            text: "Привет мир",
+          });
+
+          const transcribeReq = receivedHexRequests.find((r) =>
+            r.url.startsWith("/transcriptions"),
+          );
+          expect(transcribeReq).toBeDefined();
+          expect(transcribeReq?.auth).toBe(`Bearer ${secretToken}`);
+          expect(transcribeReq?.contentType).toBe("audio/wav");
+          expect(transcribeReq?.url).toBe("/transcriptions?model=gigaam_v3&language=ru");
+          expect(transcribeReq?.body.toString("ascii", 0, 4)).toBe("RIFF");
+          expect(transcribeReq?.body.toString("ascii", 8, 12)).toBe("WAVE");
+          expect(transcribeReq?.body.byteLength).toBe(44 + pcmSamples.length * 2);
+
+          // 3. Foreign Origin -> 403
+          const foreignStatusRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_STATUS_PATH}`, {
+              headers: { Origin: "https://evil.example" },
+            }),
+          );
+          expect(foreignStatusRes.status).toBe(403);
+
+          const foreignTranscribeRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_TRANSCRIBE_PATH}`, {
+              method: "POST",
+              headers: { Origin: "https://evil.example" },
+              body: new Uint8Array(pcmSamples.buffer),
+            }),
+          );
+          expect(foreignTranscribeRes.status).toBe(403);
+
+          // 4. Payload exceeding maxPcmBytes -> 413
+          const oversizedRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_TRANSCRIBE_PATH}`, {
+              method: "POST",
+              headers: { Origin: staticServer.url },
+              body: new Uint8Array(2048),
+            }),
+          );
+          expect(oversizedRes.status).toBe(413);
+        }).pipe(Effect.scoped, Effect.provide(TestLayer)),
+    );
+
+    it.effect(
+      "returns available:false on /status and 503 on /transcribe when Hex is not running",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { distDir } = yield* createTempDistDir();
+          const emptyHexDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-custom-no-hex-" });
+
+          const staticServer = yield* startStaticServer({
+            distDir,
+            host: "127.0.0.1",
+            port: 0,
+            proxyTarget: null,
+            hexSpeech: {
+              configDir: emptyHexDir,
+              isPidAlive: () => false,
+            },
+          });
+
+          const statusRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_STATUS_PATH}`),
+          );
+          expect(statusRes.status).toBe(200);
+          expect(yield* Effect.promise(() => statusRes.json())).toEqual({
+            available: false,
+            model: null,
+            language: null,
+          });
+
+          const pcm = new Uint8Array(new Float32Array([0.1, 0.2]).buffer);
+          const transcribeRes = yield* Effect.promise(() =>
+            fetch(`${staticServer.url}${HEX_SPEECH_TRANSCRIBE_PATH}`, {
+              method: "POST",
+              body: pcm,
+            }),
+          );
+          expect(transcribeRes.status).toBe(503);
         }).pipe(Effect.scoped, Effect.provide(TestLayer)),
     );
   });

@@ -325,12 +325,22 @@ describe("Sidebar custom-shell integration", () => {
     expect(subagentRow).not.toBeNull();
     await expect.element(screen.getByText("Researcher Agent")).toBeVisible();
 
-    // Clicking the subagent opens it in the active thread's right panel without changing main route.
-    await userEvent.click(subagentRow!);
+    // Cmd/Ctrl-clicking the subagent opens it in the active thread's right panel without changing main route.
+    await act(() => {
+      subagentRow!.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
+      );
+    });
     expect(router.history.location.pathname).toBe(`/${ENV_ID}/${mainThread.id}`);
     const rightPanel = useRightPanelStore.getState().byThreadKey[scopedThreadKey(mainRef)];
     expect(rightPanel?.isOpen).toBe(true);
     expect(rightPanel?.activeSurfaceId).toBe(`thread:${subagentThread.id}`);
+
+    // Regular click on the subagent opens its full session in the main window.
+    await userEvent.click(subagentRow!);
+    await vi.waitFor(() => {
+      expect(router.history.location.pathname).toBe(`/${ENV_ID}/${subagentThread.id}`);
+    });
   });
 
   it("excludes hidden older threads from Shift-click range selection in date-grouped mode", async () => {

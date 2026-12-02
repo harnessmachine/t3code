@@ -229,20 +229,35 @@ describe("SidebarSubagentBranch and useSubagentBranches", () => {
     );
     expect(historicalRow).not.toBeNull();
 
-    // Regular click opens side chat.
+    // Regular click opens in main view.
     await userEvent.click(historicalRow!);
-    expect(onOpenSide).toHaveBeenCalledTimes(1);
-    expect(onOpenSide.mock.calls[0]?.[0]?.id).toBe("sub-idle");
-    expect(onOpenMain).toHaveBeenCalledTimes(0);
+    expect(onOpenMain).toHaveBeenCalledTimes(1);
+    expect(onOpenMain.mock.calls[0]?.[0]?.id).toBe("sub-idle");
+    expect(onOpenSide).toHaveBeenCalledTimes(0);
 
-    // Cmd/Ctrl-click opens in main view.
+    // Cmd/Ctrl-click opens side chat.
     await act(() => {
       historicalRow!.dispatchEvent(
         new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
       );
     });
-    expect(onOpenMain).toHaveBeenCalledTimes(1);
-    expect(onOpenMain.mock.calls[0]?.[0]?.id).toBe("sub-idle");
+    expect(onOpenSide).toHaveBeenCalledTimes(1);
+    expect(onOpenSide.mock.calls[0]?.[0]?.id).toBe("sub-idle");
+
+    // Middle-click also opens side chat.
+    await act(() => {
+      historicalRow!.dispatchEvent(
+        new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }),
+      );
+    });
+    expect(onOpenSide).toHaveBeenCalledTimes(2);
+    expect(onOpenSide.mock.calls[1]?.[0]?.id).toBe("sub-idle");
+
+    // Enter opens in main view.
+    historicalRow!.focus();
+    await userEvent.keyboard("{Enter}");
+    expect(onOpenMain).toHaveBeenCalledTimes(2);
+    expect(onOpenMain.mock.calls[1]?.[0]?.id).toBe("sub-idle");
   });
 
   it("handles ArrowRight/ArrowLeft on SidebarThreadRow without navigating and moves focus between parent and child", async () => {
