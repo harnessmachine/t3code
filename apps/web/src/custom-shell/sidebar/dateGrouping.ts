@@ -84,12 +84,15 @@ function compareThreadsCreatedDesc<T extends { id: string; createdAt: string }>(
   return 0;
 }
 
-export function groupThreadsByCreatedDate<T extends { id: string; createdAt: string }>(options: {
+export function groupThreadsByCreatedDate<
+  T extends { id: string; createdAt: string; updatedAt?: string | null | undefined },
+>(options: {
   readonly threads: readonly T[];
   readonly nowMs: number;
   readonly windowDays?: number | undefined;
   readonly activeThreadKey?: string | null | undefined;
   readonly getThreadKey?: ((thread: T) => string) | undefined;
+  readonly getTimestamp?: ((thread: T) => string | null | undefined) | undefined;
   readonly showOlder?: boolean | undefined;
   readonly collapsedBuckets?: ReadonlySet<string> | undefined;
 }): DateGroupedThreads<T> {
@@ -99,6 +102,7 @@ export function groupThreadsByCreatedDate<T extends { id: string; createdAt: str
     windowDays = SIDEBAR_DATE_WINDOW_DAYS,
     activeThreadKey = null,
     getThreadKey,
+    getTimestamp,
     showOlder = false,
     collapsedBuckets,
   } = options;
@@ -108,10 +112,13 @@ export function groupThreadsByCreatedDate<T extends { id: string; createdAt: str
   const nowDay = localCalendarDayNumber(effectiveNowMs);
 
   const sortedEntries = threads
-    .map((thread) => ({
-      thread,
-      createdAtMs: parseCreatedAtMs(thread.createdAt),
-    }))
+    .map((thread) => {
+      const effectiveTimestamp = getTimestamp?.(thread) ?? thread.updatedAt ?? thread.createdAt;
+      return {
+        thread,
+        createdAtMs: parseCreatedAtMs(effectiveTimestamp),
+      };
+    })
     .toSorted(compareThreadsCreatedDesc);
 
   const groupedByBucket: Record<DateBucketId, T[]> = {

@@ -37,7 +37,11 @@ import {
   createInboxReturnTracker,
   isThreadWorking,
 } from "@t3tools/client-runtime/state/thread-inbox";
-import { activeThreadSortKey, sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
+import {
+  activeThreadSortKey,
+  resolveThreadActivityTimestamp,
+  sortSettledThreads,
+} from "@t3tools/client-runtime/state/thread-sort";
 import {
   nextShownOrder,
   threadSearchMatchKey,
@@ -605,6 +609,7 @@ function useSidebarThreads(input: {
     nowMinute,
     activeThreadKey: routeRowThreadKey,
     getThreadKey: threadShellKey,
+    getTimestamp: resolveThreadActivityTimestamp,
     resetScopeKey: projectScopeKey ?? "all",
   });
   const orderedThreads = [

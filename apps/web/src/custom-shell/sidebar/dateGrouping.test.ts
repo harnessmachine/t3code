@@ -267,4 +267,39 @@ describe("groupThreadsByCreatedDate", () => {
     expect(isWithinDateWindow("not-a-timestamp", nowMs)).toBe(false);
     expect(isWithinDateWindow(localIso(2026, 11, 12, 12, 0, 0), nowMs)).toBe(true);
   });
+
+  it("sorts and buckets by latest activity timestamp when updatedAt or getTimestamp is provided", () => {
+    const nowMs = localMs(2026, 11, 10, 18, 55, 0);
+    const threads = [
+      {
+        id: "created-newer-idle",
+        createdAt: localIso(2026, 11, 10, 18, 0, 0),
+        updatedAt: localIso(2026, 11, 10, 18, 10, 0),
+      },
+      {
+        id: "created-older-just-finished",
+        createdAt: localIso(2026, 11, 9, 10, 0, 0),
+        updatedAt: localIso(2026, 11, 10, 18, 54, 0),
+      },
+    ];
+
+    const result = groupThreadsByCreatedDate({ threads, nowMs });
+
+    expect(bucketIds(result)).toEqual(["today"]);
+    expect(result.buckets[0]?.threads.map((t) => t.id)).toEqual([
+      "created-older-just-finished",
+      "created-newer-idle",
+    ]);
+
+    const viaCustomGetter = groupThreadsByCreatedDate({
+      threads,
+      nowMs,
+      getTimestamp: (t) =>
+        t.id === "created-newer-idle" ? localIso(2026, 11, 10, 18, 55, 0) : t.updatedAt,
+    });
+    expect(viaCustomGetter.buckets[0]?.threads.map((t) => t.id)).toEqual([
+      "created-newer-idle",
+      "created-older-just-finished",
+    ]);
+  });
 });

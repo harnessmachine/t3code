@@ -38,13 +38,16 @@ export function isSidebarHoverProbeEligible(
   return isWithinDateWindow(createdAt, nowMs);
 }
 
-export function useSidebarCustomShellDateState<T extends { id: string; createdAt: string }>(input: {
+export function useSidebarCustomShellDateState<
+  T extends { id: string; createdAt: string; updatedAt?: string | null | undefined },
+>(input: {
   readonly enabled: boolean;
   readonly activeThreads: readonly T[];
   readonly workingThreads: readonly T[];
   readonly nowMinute: string;
   readonly activeThreadKey: string | null;
   readonly getThreadKey: (thread: T) => string;
+  readonly getTimestamp?: ((thread: T) => string | null | undefined) | undefined;
   readonly resetScopeKey: string;
 }): SidebarCustomShellDateState<T> {
   const {
@@ -54,6 +57,7 @@ export function useSidebarCustomShellDateState<T extends { id: string; createdAt
     nowMinute,
     activeThreadKey,
     getThreadKey,
+    getTimestamp,
     resetScopeKey,
   } = input;
 
@@ -78,6 +82,7 @@ export function useSidebarCustomShellDateState<T extends { id: string; createdAt
         nowMs: nowMinuteMs,
         activeThreadKey,
         getThreadKey,
+        getTimestamp,
         showOlder,
         collapsedBuckets,
       })
