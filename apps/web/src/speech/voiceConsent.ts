@@ -13,10 +13,12 @@ import {
 // Separate keys: a stale window saving ordinary preferences must not restore either grant.
 const AUDIO_KEY = "t3code:voice-audio-grant:v1";
 const CLEANUP_KEY = "t3code:voice-cleanup-grant:v1";
-// "device" is Apple Speech in the macOS desktop app. Audio stays on this device, so it stays out of the shared contract.
+// "device" is Apple Speech in the macOS desktop app; "hex" is local Hex on this Mac. Audio stays on this device, so both stay out of the shared contract.
+export const HEX_AUTO_GRANT_ID = "hex-auto";
 const AudioDestination = Schema.Union([
   VoiceTranscriptionDestination,
   Schema.Struct({ kind: Schema.Literal("device") }),
+  Schema.Struct({ kind: Schema.Literal("hex") }),
 ]);
 export type AudioDestination = typeof AudioDestination.Type;
 const Grant = Schema.Struct({ id: Schema.String, destination: AudioDestination });
@@ -93,15 +95,28 @@ export function bindAudioGrant(id: string) {
   try {
     let cachedRaw: string | null = null;
     let choice: AudioChoice = null;
-    const current = () => {
+    const currentActive = () => {
       const raw = window.localStorage.getItem(AUDIO_KEY);
       if (raw !== cachedRaw) {
         choice = raw ? decodeChoice(raw) : null;
         cachedRaw = raw;
       }
-      const active = activeChoice(choice, readSaveMarker(pendingGrant(choice)?.id));
+      return activeChoice(choice, readSaveMarker(pendingGrant(choice)?.id));
+    };
+    const current = () => {
+      const active = currentActive();
       return active === "off" ? null : active;
     };
+    if (id === HEX_AUTO_GRANT_ID) {
+      if (currentActive() !== null) return () => false;
+      return () => {
+        try {
+          return currentActive() === null;
+        } catch {
+          return false;
+        }
+      };
+    }
     const bound = current();
     if (bound?.id !== id) return () => false;
     return () => {

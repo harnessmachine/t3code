@@ -63,6 +63,7 @@ import { useThreadSelectionStore } from "../threadSelectionStore";
 import { readLocalApi } from "../localApi";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
+import { SIDEBAR_DATE_MODE_KEY } from "../custom-shell/storage";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
 import { SidebarProvider, useSidebar } from "./ui/sidebar";
@@ -301,6 +302,16 @@ describe("sidebar project labels for older records", () => {
     "keeps names on pinned and unpinned threads when grouping by %s",
     async (mode) => {
       using stack = new DisposableStack();
+      // Upstream test asserts flat rendering of hardcoded 2026-01-01 fixtures (> 4 days old).
+      const previousDateMode = window.localStorage.getItem(SIDEBAR_DATE_MODE_KEY);
+      window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, "false");
+      stack.defer(() => {
+        if (previousDateMode === null) {
+          window.localStorage.removeItem(SIDEBAR_DATE_MODE_KEY);
+        } else {
+          window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, previousDateMode);
+        }
+      });
       const previousSettings = getClientSettings();
       stack.defer(() => __setClientSettingsForTests(previousSettings));
       __setClientSettingsForTests({
@@ -526,6 +537,16 @@ describe("sidebar thread click", () => {
 describe("sidebar settle and advance", () => {
   it("advances from the parent row when settling an open linked delegated task", async () => {
     using stack = new DisposableStack();
+    // Upstream test asserts activeOrderKey flat-mode order (aa -> ba -> ca).
+    const previousDateMode = window.localStorage.getItem(SIDEBAR_DATE_MODE_KEY);
+    window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, "false");
+    stack.defer(() => {
+      if (previousDateMode === null) {
+        window.localStorage.removeItem(SIDEBAR_DATE_MODE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, previousDateMode);
+      }
+    });
     const previousSettings = getClientSettings();
     stack.defer(() => __setClientSettingsForTests(previousSettings));
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarWorkingShelfEnabled: false });

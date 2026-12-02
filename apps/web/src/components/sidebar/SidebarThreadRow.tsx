@@ -44,6 +44,7 @@ import {
   ArrowRightLeftIcon,
   BotIcon,
   CheckIcon,
+  ChevronRightIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -65,6 +66,7 @@ import {
 import {
   memo,
   Fragment,
+  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -551,6 +553,8 @@ export function sidebarCardHeightRem(input: {
 // re-renders every row and marker on each sidebar update.
 export const SIDEBAR_SORTABLE_DRAG_DISABLED = { draggable: true } as const;
 const SIDEBAR_SORTABLE_DRAG_ENABLED = { draggable: false } as const;
+const SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_DISABLED = { draggable: true, droppable: true } as const;
+const SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_ENABLED = { draggable: false, droppable: true } as const;
 
 // Takes the row's props rather than a render function: a closure from the
 // sidebar body is new on every sidebar render, which rebuilt the bag and
@@ -559,18 +563,29 @@ export function SortableThreadRow(
   props: Omit<SidebarThreadRowProps, "sortable"> & {
     sortableId: string;
     sortableDisabled: boolean;
+    droppableDisabled?: boolean;
     contextDrag: boolean;
   },
 ) {
-  const { sortableId, sortableDisabled, contextDrag, ...rowProps } = props;
+  const {
+    sortableId,
+    sortableDisabled,
+    droppableDisabled = false,
+    contextDrag,
+    ...rowProps
+  } = props;
   const canOperateThread = useEnvironmentScope(
     rowProps.thread.environmentId,
     AuthOrchestrationOperateScope,
   );
+  const dragDisabled = sortableDisabled || !canOperateThread;
   const { listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: sortableId,
-    disabled:
-      sortableDisabled || !canOperateThread
+    disabled: droppableDisabled
+      ? dragDisabled
+        ? SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_DISABLED
+        : SIDEBAR_SORTABLE_CONTEXT_ONLY_DRAG_ENABLED
+      : dragDisabled
         ? SIDEBAR_SORTABLE_DRAG_DISABLED
         : SIDEBAR_SORTABLE_DRAG_ENABLED,
     animateLayoutChanges: animateSidebarLayoutChanges,
@@ -708,6 +723,12 @@ type SidebarThreadRowProps = {
   onUnpin: (threadRef: ScopedThreadRef) => void;
   onAcknowledgeWoke: (threadRef: ScopedThreadRef, visitedAt: string) => void;
   onFileDropThreads?: ((threadRef: ScopedThreadRef, files: File[]) => void) | undefined;
+  hasBranchChildren?: boolean | undefined;
+  branchExpanded?: boolean | undefined;
+  branchHoverProbeEligible?: boolean | undefined;
+  onBranchToggle?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  onBranchHoverStart?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  onBranchHoverEnd?: ((threadRef: ScopedThreadRef) => void) | undefined;
   /** A sample row in the layout editor: no live git, pull request or issue lookups, no hover card. */
   preview?: boolean | undefined;
 };
@@ -1020,6 +1041,50 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
     event.preventDefault();
     onContextMenu(threadRef, { x: event.clientX, y: event.clientY }, contextMenuSourceOf(event));
   };
+  const hasBranchChildren = props.hasBranchChildren === true;
+  const branchExpanded = props.branchExpanded === true;
+  const branchHoverProbeEligible = props.branchHoverProbeEligible === true;
+  const { onBranchToggle, onBranchHoverStart, onBranchHoverEnd } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels any pending debounced hover probe if the row unmounts or leaves the probe window
+  useEffect(() => {
+    if (!branchHoverProbeEligible || onBranchHoverEnd === undefined) return;
+    const ref = scopeThreadRef(thread.environmentId, thread.id);
+    return () => {
+      onBranchHoverEnd(ref);
+    };
+  }, [branchHoverProbeEligible, onBranchHoverEnd, thread.environmentId, thread.id]);
+  const handlePointerEnter = (event: ReactPointerEvent<HTMLDivElement>) => {
+    intentPrefetch.onPointerEnter?.(event);
+    if (branchHoverProbeEligible) {
+      onBranchHoverStart?.(threadRef);
+    }
+  };
+  const handlePointerLeave = () => {
+    intentPrefetch.onPointerLeave?.();
+    if (branchHoverProbeEligible) {
+      onBranchHoverEnd?.(threadRef);
+    }
+  };
+  const handleKeyDownCapture = (event: ReactKeyboardEvent) => {
+    if (
+      event.target !== event.currentTarget ||
+      (!hasBranchChildren && !branchExpanded) ||
+      onBranchToggle === undefined
+    ) {
+      return;
+    }
+    if (event.key === "ArrowRight" && !branchExpanded) {
+      event.preventDefault();
+      event.stopPropagation();
+      onBranchToggle(threadRef);
+      return;
+    }
+    if (event.key === "ArrowLeft" && branchExpanded) {
+      event.preventDefault();
+      event.stopPropagation();
+      onBranchToggle(threadRef);
+    }
+  };
   const handleKeyDown = (event: ReactKeyboardEvent) => {
     if (event.target !== event.currentTarget) return;
     if (
@@ -1249,6 +1314,30 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
       ) : null}
     </span>
   );
+  const branchToggleButton =
+    (hasBranchChildren || branchExpanded) && onBranchToggle !== undefined ? (
+      <button
+        type="button"
+        data-sidebar-branch-toggle="true"
+        aria-expanded={branchExpanded}
+        aria-label={branchExpanded ? gt("Collapse subagents") : gt("Expand subagents")}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onBranchToggle(threadRef);
+        }}
+        className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-muted-foreground/75 transition-colors hover:bg-sidebar-row-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        <ChevronRightIcon
+          aria-hidden
+          className={cn(
+            "size-3.5 transition-transform duration-150",
+            branchExpanded && "rotate-90",
+          )}
+        />
+      </button>
+    ) : null;
 
   const prBadgeShape = useSharedThreadPullRequestBadge(
     thread.environmentId,
@@ -1598,6 +1687,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
         return (
           <>
             {title}
+            {branchToggleButton}
             {isRegeneratingTitle ? (
               <span role="status" className="sr-only">
                 <T>Regenerating title</T>
@@ -1742,10 +1832,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                 inFolder && "ps-9",
               )}
               onClick={handleClick}
-              onPointerEnter={intentPrefetch.onPointerEnter}
-              onPointerLeave={intentPrefetch.onPointerLeave}
+              onPointerEnter={handlePointerEnter}
+              onPointerLeave={handlePointerLeave}
               onPointerDown={intentPrefetch.onPointerDown}
               onDoubleClick={handleDoubleClick}
+              onKeyDownCapture={handleKeyDownCapture}
               onKeyDown={handleKeyDown}
               onContextMenu={handleContextMenu}
             />
@@ -1768,6 +1859,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             )}
             {draftIndicator}
             {title}
+            {branchToggleButton}
             {multiline ? titleLineItems : null}
             {pinIndicator}
             {hostPressureIcon}
@@ -1977,10 +2069,11 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             aria-busy={isRegeneratingTitle || undefined}
             className={rowSurfaceClassName}
             onClick={handleClick}
-            onPointerEnter={intentPrefetch.onPointerEnter}
-            onPointerLeave={intentPrefetch.onPointerLeave}
+            onPointerEnter={handlePointerEnter}
+            onPointerLeave={handlePointerLeave}
             onPointerDown={intentPrefetch.onPointerDown}
             onDoubleClick={handleDoubleClick}
+            onKeyDownCapture={handleKeyDownCapture}
             onKeyDown={handleKeyDown}
             onContextMenu={handleContextMenu}
           />

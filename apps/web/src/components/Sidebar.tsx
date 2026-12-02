@@ -69,6 +69,7 @@ import {
 } from "@t3tools/client-runtime/state/threads";
 
 import {
+  CalendarDaysIcon,
   CheckIcon,
   ChevronDownIcon,
   FolderIcon,
@@ -77,6 +78,7 @@ import {
   SettingsIcon,
 } from "lucide-react";
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useReducer,
@@ -295,6 +297,20 @@ import {
   SidebarSectionHeader,
   SidebarSectionPlaceholder,
 } from "./sidebar/SidebarListMarkers";
+import { useSidebarDateMode } from "../custom-shell/storage";
+import {
+  SidebarDateGroups,
+  SidebarWorkingTopSection,
+} from "../custom-shell/sidebar/SidebarDateGroups";
+import { SidebarSubagentBranch } from "../custom-shell/sidebar/SidebarSubagentBranch";
+import {
+  isSidebarHoverProbeEligible,
+  openSubagentSideThread,
+  useActiveSideThreadKey,
+  useSidebarCustomShellDateState,
+} from "../custom-shell/sidebar/sidebarCustomShellState";
+import type { SidebarSubagentThreadLike } from "../custom-shell/sidebar/subagentBranches";
+import { useSubagentBranches } from "../custom-shell/sidebar/useSubagentBranches";
 
 function sameSidebarProviderEntries(
   left: ReadonlyMap<string, SidebarProviderEntry>,
@@ -452,6 +468,7 @@ function useSidebarThreads(input: {
   readonly folderGroups: readonly SidebarProjectSnapshot[] | null;
   // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
   readonly keepEmptyFolders: (group: SidebarProjectSnapshot) => boolean;
+  readonly isDateGroupedMode: boolean;
 }) {
   const {
     projectScopeKey,
@@ -465,11 +482,13 @@ function useSidebarThreads(input: {
     departingThreadKey,
     folderGroups,
     keepEmptyFolders: keepEmpty,
+    isDateGroupedMode,
   } = input;
   const shelfRouteThreadKey = routeRowThreadKey === departingThreadKey ? null : routeRowThreadKey;
+  const clientWorkingShelfEnabled = useClientSettings((s) => s.sidebarWorkingShelfEnabled);
   // Folders already separate the work, so boring mode has no Working shelf.
   const workingShelfEnabled =
-    useClientSettings((s) => s.sidebarWorkingShelfEnabled) && folderGroups === null;
+    (isDateGroupedMode || clientWorkingShelfEnabled) && folderGroups === null;
   const inboxReturnsVersion = useSyncExternalStore(
     inboxReturns.subscribe,
     inboxReturns.getSnapshot,
@@ -579,12 +598,24 @@ function useSidebarThreads(input: {
             canShowLess: showAll && hidden.length > 0,
           };
         });
+  const dateModeState = useSidebarCustomShellDateState({
+    enabled: isDateGroupedMode,
+    activeThreads,
+    workingThreads,
+    nowMinute,
+    activeThreadKey: routeRowThreadKey,
+    getThreadKey: threadShellKey,
+    resetScopeKey: projectScopeKey ?? "all",
+  });
   const orderedThreads = [
+    ...(isDateGroupedMode ? dateModeState.visibleWorkingTopThreads : []),
     ...pinnedThreads,
-    ...(projectFolders === null
-      ? activeThreads
-      : projectFolders.flatMap((folder) => folder.threads)),
-    ...visibleWorkingThreads,
+    ...(projectFolders !== null
+      ? projectFolders.flatMap((folder) => folder.threads)
+      : isDateGroupedMode
+        ? dateModeState.visibleActiveThreads
+        : activeThreads),
+    ...(isDateGroupedMode ? [] : visibleWorkingThreads),
     ...visibleSnoozedThreads,
     ...renderedSettledThreads,
   ];
@@ -600,6 +631,7 @@ function useSidebarThreads(input: {
   }
   return {
     ...partition,
+    dateModeState,
     threads,
     workingShelfEnabled,
     searchableThreads: [
@@ -1032,6 +1064,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   });
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
+  const [sidebarDateMode, setSidebarDateMode] = useSidebarDateMode();
   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
   const storedRowLayout = useClientSettings((settings) => settings.sidebarRowLayout);
   const newThreadContext = useHandleNewThread();
@@ -1360,7 +1393,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  const folderGroups = boringSidebarEnabled
+    ? scopedProjectGroups.length === 0
+      ? // An archived project keeps a folder for its active threads, below the rest.
+        [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
+      : scopedProjectGroups
+    : null;
+  const isDateGroupedMode = sidebarDateMode && !isSearchingThreads && folderGroups === null;
+  const subagentBranches = useSubagentBranches(listedThreads, {
+    shellGenerationKey: `${connectedEnvironmentIds.join(",")}:${threads.length}`,
+  });
+  const activeSideThreadKey = useActiveSideThreadKey(routeThreadRef);
+
   const {
+    dateModeState,
     workingShelfEnabled,
     pinnedThreads,
     draggableThreadKeys,
@@ -1407,14 +1453,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
-    folderGroups: boringSidebarEnabled
-      ? scopedProjectGroups.length === 0
-        ? // An archived project keeps a folder for its active threads, below the rest.
-          [...scopeGroups, ...projectGroups.filter((project) => project.archived)]
-        : scopedProjectGroups
-      : null,
+    folderGroups,
     keepEmptyFolders: (group) =>
       scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+    isDateGroupedMode,
   });
 
   // Ranked across environments as the palette ranks them, so one
@@ -2042,14 +2084,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     ) {
       return [];
     }
-    const items: SidebarListItem[] = [{ kind: "marker", marker: "pinned-header" }];
+    const items: SidebarListItem[] = [];
+    items.push({ kind: "marker", marker: "pinned-header" });
     const pinnedRows = rowsOf(pinnedThreads, "pinned");
     items.push(...pinnedRows);
     items.push({ kind: "marker", marker: "pinned-divider" });
-    const activeRows = rowsOf(activeThreads, "active");
+    const activeRows = rowsOf(
+      isDateGroupedMode ? dateModeState.visibleActiveThreads : activeThreads,
+      "active",
+    );
     items.push({ kind: "marker", marker: "active-placeholder" });
     items.push(...activeRows);
-    if (workingThreads.length > 0) {
+    if (!isDateGroupedMode && workingThreads.length > 0) {
       items.push({ kind: "marker", marker: "working-header" });
       items.push(...rowsOf(visibleWorkingThreads, "working"));
     }
@@ -2076,15 +2122,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     // Update the local list too; threadByKey already omits rows moved into collapsed shelves.
     sidebarListItems = sidebarListItemsFresh;
   }
+  const isDraggedThreadPresent =
+    dragState === null ||
+    sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey) ||
+    (isDateGroupedMode &&
+      dateModeState.visibleWorkingTopThreads.some(
+        (thread) => threadShellKey(thread) === dragState.activeKey,
+      ));
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- cancels the dnd-kit drag sensor when the dragged row leaves the list
   useEffect(() => {
-    if (
-      dragState !== null &&
-      !sidebarListItems.some((item) => item.kind === "thread" && item.key === dragState.activeKey)
-    ) {
+    if (!isDraggedThreadPresent) {
       cancelThreadDrag();
     }
-  }, [cancelThreadDrag, dragState, sidebarListItems]);
+  }, [cancelThreadDrag, isDraggedThreadPresent]);
   // Only order, section, or draft changes need layout reads and motion.
   const listMotionLayoutKey = [
     sidebarListItemsKey,
@@ -3139,6 +3189,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       ? shortcutLabelForCommand(keybindings, "chat.newLocal")
       : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
+  const handleSubagentOpenMain = (subagentThread: SidebarSubagentThreadLike) => {
+    void navigateToThread(scopeThreadRef(subagentThread.environmentId, subagentThread.id));
+  };
+  const handleSubagentOpenSide = (subagentThread: SidebarSubagentThreadLike) => {
+    openSubagentSideThread({
+      subagentThread,
+      routeThreadRef,
+      navigate: (targetRef) => {
+        void navigateToThread(targetRef);
+      },
+      closeMobile: isMobile ? () => setOpenMobile(false) : undefined,
+    });
+  };
   return (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
@@ -3149,6 +3212,19 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           <SidebarGroup className="z-[1]">
             <SidebarThreadHeader
               hasProjects={projectGroups.length > 0}
+              viewAction={
+                !boringSidebarEnabled ? (
+                  <SidebarHeaderIconButton
+                    data-testid="sidebar-date-mode-toggle"
+                    aria-pressed={sidebarDateMode}
+                    variant={sidebarDateMode ? "outline" : "default"}
+                    label={sidebarDateMode ? gt("Group by date: on") : gt("Group by date")}
+                    onClick={() => setSidebarDateMode((current) => !current)}
+                  >
+                    <CalendarDaysIcon className="size-4" />
+                  </SidebarHeaderIconButton>
+                ) : null
+              }
               projectScope={
                 <Combobox
                   items={projectScopeItems}
@@ -3578,10 +3654,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                       section: SidebarSection,
                       // The tree row of the project folder this row sits in.
                       folderRow?: string,
+                      navigationParent?: string,
                     ) => {
-                      const threadKey = scopedThreadKey(
-                        scopeThreadRef(thread.environmentId, thread.id),
-                      );
+                      const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+                      const threadKey = scopedThreadKey(threadRef);
                       const isCard =
                         section === "active" || section === "pinned" || section === "working";
                       const rowVariant = folderRow
@@ -3591,11 +3667,13 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         : isCard
                           ? "card"
                           : "slim";
-                      return (
+                      const isBranchExpanded = subagentBranches.isExpanded(threadKey);
+                      const row = (
                         <SortableThreadRow
                           key={threadKey}
                           sortableId={threadKey}
                           contextDrag={isContextDrag}
+                          droppableDisabled={isDateGroupedMode && section === "working"}
                           sortableDisabled={
                             renamingThreadKey === threadKey ||
                             !draggableThreadKeys.has(threadKey) ||
@@ -3605,6 +3683,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           variant={rowVariant}
                           layout={rowLayout}
                           navigationParent={
+                            navigationParent ??
                             folderRow ??
                             (section === "working" || section === "snoozed" || section === "settled"
                               ? `shelf:${section}`
@@ -3679,7 +3758,37 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           onUnpin={attemptUnpin}
                           onAcknowledgeWoke={acknowledgeWoke}
                           onFileDropThreads={handleThreadFileDrop}
+                          hasBranchChildren={subagentBranches.hasChildren(threadKey)}
+                          branchExpanded={isBranchExpanded}
+                          branchHoverProbeEligible={isSidebarHoverProbeEligible(
+                            section,
+                            thread.createdAt,
+                            dateModeState.nowMinuteMs,
+                          )}
+                          onBranchToggle={subagentBranches.toggleBranch}
+                          onBranchHoverStart={subagentBranches.handleBranchHoverStart}
+                          onBranchHoverEnd={subagentBranches.handleBranchHoverEnd}
                         />
+                      );
+                      if (!isBranchExpanded) return row;
+                      const branchLoadState = subagentBranches.getBranchLoadState(threadKey);
+                      return (
+                        <Fragment key={threadKey}>
+                          {row}
+                          <li className="list-none">
+                            <SidebarSubagentBranch
+                              parentRowId={threadKey}
+                              nodes={subagentBranches.getBranchNodes(threadKey)}
+                              activeThreadKey={routeThreadKey}
+                              activeSideThreadKey={activeSideThreadKey}
+                              loading={branchLoadState.loading}
+                              error={branchLoadState.error}
+                              onRetry={() => subagentBranches.retryBranch(threadRef)}
+                              onOpenSide={handleSubagentOpenSide}
+                              onOpenMain={handleSubagentOpenMain}
+                            />
+                          </li>
+                        </Fragment>
                       );
                     };
                     const from = isContextDrag ? null : (dragState?.activeSection ?? null);
@@ -3698,10 +3807,30 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                         onDraftContextMenu={handleDraftContextMenu}
                       />,
                     ];
+                    if (isDateGroupedMode && workingThreads.length > 0) {
+                      items.push(
+                        <li key="working-top" className="list-none">
+                          <SidebarWorkingTopSection
+                            threads={workingThreads}
+                            activeThreadKey={routeRowThreadKey}
+                            getThreadKey={threadShellKey}
+                            expanded={dateModeState.workingTopExpanded}
+                            onToggleExpanded={dateModeState.toggleWorkingTopExpanded}
+                            renderRow={(thread, context) =>
+                              renderThreadRow(thread, "working", undefined, context.parentRowId)
+                            }
+                          />
+                        </li>,
+                      );
+                    }
                     for (const item of sidebarListItems) {
                       if (item.kind === "thread") {
-                        // Folders draw active rows in their own place below.
-                        if (projectFolders !== null && item.section === "active") continue;
+                        // Folders and date groups draw active rows in their own place below.
+                        if (
+                          (projectFolders !== null && item.section === "active") ||
+                          (isDateGroupedMode && item.section === "active")
+                        )
+                          continue;
                         items.push(renderThreadRow(threadByKey.get(item.key)!, item.section));
                         continue;
                       }
@@ -3795,6 +3924,32 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               isDropTarget={dragTargetSection === "active"}
                             />,
                           );
+                          if (isDateGroupedMode && activeThreads.length > 0) {
+                            items.push(
+                              <li key="date-groups" className="list-none">
+                                <SidebarDateGroups
+                                  threads={activeThreads}
+                                  nowMs={dateModeState.nowMinuteMs}
+                                  activeThreadKey={routeRowThreadKey}
+                                  getThreadKey={threadShellKey}
+                                  resetScopeKey={projectScopeKey ?? "all"}
+                                  grouped={dateModeState.grouped ?? undefined}
+                                  showOlder={dateModeState.showOlder}
+                                  onToggleShowOlder={dateModeState.toggleShowOlder}
+                                  collapsedBuckets={dateModeState.collapsedBuckets}
+                                  onToggleBucket={dateModeState.toggleBucket}
+                                  renderRow={(thread, context) =>
+                                    renderThreadRow(
+                                      thread,
+                                      "active",
+                                      undefined,
+                                      context.parentRowId,
+                                    )
+                                  }
+                                />
+                              </li>,
+                            );
+                          }
                           break;
                         case "working-header":
                           items.push(
@@ -3816,7 +3971,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                             <SidebarSectionHeader
                               key="snoozed-shelf-header"
                               marker="snoozed-header"
-                              className={cn(workingThreads.length === 0 && "mt-auto")}
+                              className={cn(
+                                (isDateGroupedMode || workingThreads.length === 0) && "mt-auto",
+                              )}
                               label={gt("Snoozed", { $context: "sidebar section" })}
                               count={snoozedThreads.length}
                               toggle={{
@@ -3832,7 +3989,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               key="settled-shelf-header"
                               marker="settled-header"
                               className={cn(
-                                workingThreads.length + snoozedThreads.length === 0 && "mt-auto",
+                                (isDateGroupedMode ? 0 : workingThreads.length) +
+                                  snoozedThreads.length ===
+                                  0 && "mt-auto",
                               )}
                               label={gt("Settled", { $context: "sidebar section" })}
                               count={settledCount}

@@ -27,6 +27,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import { SIDEBAR_DATE_MODE_KEY } from "~/custom-shell/storage";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
@@ -138,6 +139,18 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 }));
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+  // Fixture threads use hardcoded 2026-01-01 timestamps (>4d old), so test the upstream flat sidebar view.
+  const previousDateMode = window.localStorage.getItem(SIDEBAR_DATE_MODE_KEY);
+  window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, "false");
+  using _restoreDateMode = {
+    [Symbol.dispose]: () => {
+      if (previousDateMode === null) {
+        window.localStorage.removeItem(SIDEBAR_DATE_MODE_KEY);
+      } else {
+        window.localStorage.setItem(SIDEBAR_DATE_MODE_KEY, previousDateMode);
+      }
+    },
+  };
   const style = document.createElement("style");
   style.textContent = stylesheet;
   document.head.append(style);
