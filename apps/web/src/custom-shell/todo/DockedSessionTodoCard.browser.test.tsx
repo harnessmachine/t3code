@@ -1,23 +1,29 @@
 import type { LegendListRef } from "@legendapp/list/react";
 import { EnvironmentId, MessageId, NodeId, PlanId, RunId, ThreadId } from "@t3tools/contracts";
 import { type ComponentProps, createRef } from "react";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 import { MessagesTimeline } from "../../components/chat/MessagesTimeline";
 import type { TaskListPlan } from "../../session-logic";
-import { render } from "../../../test/render";
-import { DockedSessionTodoCard } from "./DockedSessionTodoCard";
+import { act, fakeTimers, render } from "../../../test/render";
+import {
+  DockedSessionTodoCard,
+  TODO_HIDE_FADE_MS,
+  TODO_HIDE_HOLD_MS,
+} from "./DockedSessionTodoCard";
 import { LoaderGrid } from "./LoaderGrid";
 import loaderGridCss from "./loaderGrid.css?raw";
 
 const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
 const CREATED_AT = "2026-03-17T19:12:28.000Z";
+const RUN_1 = RunId.make("run-1");
+const RUN_2 = RunId.make("run-2");
 
-function makePlan(steps: TaskListPlan["steps"]): TaskListPlan {
+function makePlan(steps: TaskListPlan["steps"], runId: RunId | null = RUN_1): TaskListPlan {
   return {
-    id: PlanId.make("plan-1"),
+    id: PlanId.make(`plan-${runId ?? "runless"}`),
     threadId: ThreadId.make("thread-1"),
-    runId: RunId.make("run-1"),
+    runId,
     nodeId: NodeId.make("node-1"),
     kind: "todo_list",
     status: "active",
@@ -30,6 +36,15 @@ const SAMPLE_PLAN = makePlan([
   { id: "step-2", text: "Currently running step", status: "running" },
   { id: "step-3", text: "Pending follow-up step", status: "pending" },
 ]);
+
+const COMPLETED_PLAN_RUN_1 = makePlan(
+  [
+    { id: "step-1", text: "Completed step", status: "completed" },
+    { id: "step-2", text: "Second completed step", status: "completed" },
+    { id: "step-3", text: "Final completed step", status: "completed" },
+  ],
+  RUN_1,
+);
 
 type TimelineProps = ComponentProps<typeof MessagesTimeline>;
 type TimelineEntryItem = TimelineProps["timelineEntries"][number];
@@ -56,7 +71,14 @@ function makeTimelineProps(overrides: Partial<TimelineProps> = {}): TimelineProp
     activeTurnStartedAt: CREATED_AT,
     listRef: createRef<LegendListRef | null>(),
     timelineEntries: [userMessage],
-    latestRun: null,
+    latestRun: {
+      runId: RUN_1,
+      status: "running",
+      startedAt: CREATED_AT,
+      completedAt: null,
+      turnEnded: false,
+    },
+    runningRunId: RUN_1,
     turnDiffSummaries: [],
     runs: [],
     routeThreadKey: `environment-local:thread-${Math.random().toString(36).slice(2)}`,
@@ -83,18 +105,19 @@ function makeTimelineProps(overrides: Partial<TimelineProps> = {}): TimelineProp
 }
 
 it("renders all steps cleanly without a collapse button while working", async () => {
-  await using screen = await render(<DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking />, {
-    router: false,
-  });
+  await using screen = await render(
+    <DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking activeRunId={RUN_1} threadKey="thread-1" />,
+    { router: false },
+  );
 
   const card = screen.container.querySelector("[data-docked-session-todo-card='true']");
   expect(card).not.toBeNull();
+  expect(card?.getAttribute("data-todo-visibility")).toBe("visible");
   expect(card?.querySelector("button")).toBeNull();
 
   const items = screen.container.querySelectorAll("[data-docked-todo-list='true'] > li");
   expect(items).toHaveLength(3);
 
-  // Completed step has checkmark SVG, muted strikethrough text, and sr-only status
   const completedItem = items[0];
   expect(completedItem?.getAttribute("data-todo-step-status")).toBe("completed");
   expect(completedItem?.querySelector("svg")).not.toBeNull();
@@ -103,7 +126,6 @@ it("renders all steps cleanly without a collapse button while working", async ()
   expect(completedItem?.textContent).toContain("Completed step");
   expect(completedItem?.querySelector(".line-through")).not.toBeNull();
 
-  // Running step has LoaderGrid with exactly 9 cells and zero text/timer inside
   const runningItem = items[1];
   expect(runningItem?.getAttribute("data-todo-step-status")).toBe("running");
   const loader = runningItem?.querySelector("[data-loader-grid='dots']");
@@ -113,7 +135,6 @@ it("renders all steps cleanly without a collapse button while working", async ()
   expect(runningItem?.textContent).toContain("Running:");
   expect(runningItem?.textContent).toContain("Currently running step");
 
-  // Pending step has thin CircleIcon SVG and sr-only status
   const pendingItem = items[2];
   expect(pendingItem?.getAttribute("data-todo-step-status")).toBe("pending");
   expect(pendingItem?.querySelector("svg")).not.toBeNull();
@@ -124,43 +145,230 @@ it("renders all steps cleanly without a collapse button while working", async ()
 
 it("returns null when not working, when plan is null, or when steps are empty", async () => {
   await using idleScreen = await render(
-    <DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking={false} />,
+    <DockedSessionTodoCard
+      plan={SAMPLE_PLAN}
+      isWorking={false}
+      activeRunId={null}
+      threadKey="thread-1"
+    />,
     { router: false },
   );
   expect(idleScreen.container.firstElementChild).toBeNull();
 
-  await using nullScreen = await render(<DockedSessionTodoCard plan={null} isWorking />, {
-    router: false,
-  });
+  await using nullScreen = await render(
+    <DockedSessionTodoCard plan={null} isWorking activeRunId={RUN_1} threadKey="thread-1" />,
+    { router: false },
+  );
   expect(nullScreen.container.firstElementChild).toBeNull();
 
-  await using emptyScreen = await render(<DockedSessionTodoCard plan={makePlan([])} isWorking />, {
-    router: false,
-  });
+  await using emptyScreen = await render(
+    <DockedSessionTodoCard
+      plan={makePlan([])}
+      isWorking
+      activeRunId={RUN_1}
+      threadKey="thread-1"
+    />,
+    { router: false },
+  );
   expect(emptyScreen.container.firstElementChild).toBeNull();
 });
 
-it("updates live step statuses while working and disappears once the turn finishes", async () => {
-  await using screen = await render(<DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking />, {
-    router: false,
-  });
+it("never resurrects an all-completed plan from a previous run when a new turn starts", async () => {
+  await using screen = await render(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking
+      activeRunId={RUN_2}
+      threadKey="thread-1"
+    />,
+    { router: false },
+  );
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
 
+  // Also stays hidden during local send dispatch before the new runId arrives (activeRunId === null).
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking
+      activeRunId={null}
+      threadKey="thread-1"
+    />,
+  );
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
+
+  // Still visible if the completed plan belongs to the active run itself.
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking
+      activeRunId={RUN_1}
+      threadKey="thread-1"
+    />,
+  );
   expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).not.toBeNull();
+});
 
-  const updatedPlan = makePlan([
-    { id: "step-1", text: "Completed step", status: "completed" },
-    { id: "step-2", text: "Currently running step", status: "completed" },
-    { id: "step-3", text: "Pending follow-up step", status: "running" },
-  ]);
-  await screen.rerender(<DockedSessionTodoCard plan={updatedPlan} isWorking />);
+it("keeps showing an incomplete plan from a previous run when work continues on a new run", async () => {
+  await using screen = await render(
+    <DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking activeRunId={RUN_2} threadKey="thread-1" />,
+    { router: false },
+  );
 
-  const items = screen.container.querySelectorAll("[data-docked-todo-list='true'] > li");
-  expect(items[1]?.getAttribute("data-todo-step-status")).toBe("completed");
-  expect(items[2]?.getAttribute("data-todo-step-status")).toBe("running");
-  expect(items[2]?.querySelector("[data-loader-grid='dots']")).not.toBeNull();
+  const card = screen.container.querySelector("[data-docked-session-todo-card='true']");
+  expect(card).not.toBeNull();
+  expect(card?.getAttribute("data-todo-visibility")).toBe("visible");
+  expect(screen.container.querySelectorAll("[data-docked-todo-list='true'] > li")).toHaveLength(3);
+});
 
-  // Turn finishes -> card automatically disappears
-  await screen.rerender(<DockedSessionTodoCard plan={updatedPlan} isWorking={false} />);
+it("holds briefly, fades out smoothly, and unmounts after isWorking transitions true to false", async () => {
+  using _timers = fakeTimers();
+
+  await using screen = await render(
+    <DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking activeRunId={RUN_1} threadKey="thread-1" />,
+    { router: false },
+  );
+
+  expect(
+    screen.container
+      .querySelector("[data-docked-session-todo-card='true']")
+      ?.getAttribute("data-todo-visibility"),
+  ).toBe("visible");
+
+  // Turn completes and final completed steps arrive together.
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking={false}
+      activeRunId={null}
+      threadKey="thread-1"
+    />,
+  );
+
+  // During hold delay, card remains mounted with updated completed steps and full opacity.
+  const holdingCard = screen.container.querySelector("[data-docked-session-todo-card='true']");
+  expect(holdingCard).not.toBeNull();
+  expect(holdingCard?.getAttribute("data-todo-visibility")).toBe("holding");
+  expect(holdingCard?.className).toContain("opacity-100");
+  expect(holdingCard?.querySelectorAll("[data-todo-step-status='completed']").length).toBe(3);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(TODO_HIDE_HOLD_MS - 50);
+  });
+  expect(
+    screen.container
+      .querySelector("[data-docked-session-todo-card='true']")
+      ?.getAttribute("data-todo-visibility"),
+  ).toBe("holding");
+
+  // Once hold delay elapses, card transitions into fading state with opacity-0 and translate-y.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(50);
+  });
+  const fadingCard = screen.container.querySelector("[data-docked-session-todo-card='true']");
+  expect(fadingCard).not.toBeNull();
+  expect(fadingCard?.getAttribute("data-todo-visibility")).toBe("fading");
+  expect(fadingCard?.className).toContain("opacity-0");
+  expect(fadingCard?.className).toContain("-translate-y-1");
+  expect(fadingCard?.className).toContain("motion-reduce:transition-none");
+
+  // After fade-out completes, card unmounts completely.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(TODO_HIDE_FADE_MS);
+  });
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
+});
+
+it("immediately hides and does not flash if a new turn starts during the dismissal delay", async () => {
+  using _timers = fakeTimers();
+
+  await using screen = await render(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking
+      activeRunId={RUN_1}
+      threadKey="thread-1"
+    />,
+    { router: false },
+  );
+
+  // Turn 1 finishes -> enters holding phase.
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking={false}
+      activeRunId={null}
+      threadKey="thread-1"
+    />,
+  );
+  expect(
+    screen.container
+      .querySelector("[data-docked-session-todo-card='true']")
+      ?.getAttribute("data-todo-visibility"),
+  ).toBe("holding");
+
+  // Halfway through the hold delay, Turn 2 starts without creating a new todo list.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300);
+  });
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking
+      activeRunId={RUN_2}
+      threadKey="thread-1"
+    />,
+  );
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
+
+  // Advancing past old timers never resurrects the card.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(TODO_HIDE_HOLD_MS + TODO_HIDE_FADE_MS);
+  });
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
+});
+
+it("resets hold and fade timers cleanly when switching threads", async () => {
+  using _timers = fakeTimers();
+
+  await using screen = await render(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking
+      activeRunId={RUN_1}
+      threadKey="thread-a"
+    />,
+    { router: false },
+  );
+
+  // Thread A finishes -> enters holding phase.
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking={false}
+      activeRunId={null}
+      threadKey="thread-a"
+    />,
+  );
+  expect(
+    screen.container
+      .querySelector("[data-docked-session-todo-card='true']")
+      ?.getAttribute("data-todo-visibility"),
+  ).toBe("holding");
+
+  // Switch to idle Thread B -> immediately unmounted with no stale hold/fade bleed-through.
+  await screen.rerender(
+    <DockedSessionTodoCard
+      plan={COMPLETED_PLAN_RUN_1}
+      isWorking={false}
+      activeRunId={null}
+      threadKey="thread-b"
+    />,
+  );
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(TODO_HIDE_HOLD_MS + TODO_HIDE_FADE_MS);
+  });
   expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
 });
 
@@ -200,7 +408,7 @@ it("supports dots, drive, and orbit LoaderGrid variants and reduced-motion CSS",
   expect(loaderGridCss).toContain("t3-custom-pixel-on");
 });
 
-it("renders inside MessagesTimeline below the live working/thinking activity and hides when idle", async () => {
+it("renders inside MessagesTimeline below live activity, fades out on finish, and does not resurrect completed plan on next run", async () => {
   const props = makeTimelineProps();
   await using screen = await render(
     <div style={{ height: "640px", width: "760px" }}>
@@ -226,7 +434,6 @@ it("renders inside MessagesTimeline below the live working/thinking activity and
   expect(thinkingRow).not.toBeNull();
   expect(todoCard).not.toBeNull();
 
-  // Todo card appears below the working header and thinking/activity row
   expect(todoCard!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
     workingRow!.getBoundingClientRect().bottom - 1,
   );
@@ -234,14 +441,69 @@ it("renders inside MessagesTimeline below the live working/thinking activity and
     thinkingRow!.getBoundingClientRect().bottom - 1,
   );
 
-  // When the agent finishes working, the todo card automatically disappears
+  // Turn 1 finishes with all steps completed -> holds briefly then fades out and unmounts.
+  {
+    using _timers = fakeTimers();
+    await screen.rerender(
+      <div style={{ height: "640px", width: "760px" }}>
+        <MessagesTimeline
+          {...props}
+          activeTaskList={COMPLETED_PLAN_RUN_1}
+          isWorking={false}
+          runningRunId={null}
+          latestRun={{
+            runId: RUN_1,
+            status: "completed",
+            startedAt: CREATED_AT,
+            completedAt: CREATED_AT,
+            turnEnded: true,
+          }}
+        />
+      </div>,
+    );
+
+    expect(
+      screen.container
+        .querySelector("[data-docked-session-todo-card='true']")
+        ?.getAttribute("data-todo-visibility"),
+    ).toBe("holding");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TODO_HIDE_HOLD_MS);
+    });
+    expect(
+      screen.container
+        .querySelector("[data-docked-session-todo-card='true']")
+        ?.getAttribute("data-todo-visibility"),
+    ).toBe("fading");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TODO_HIDE_FADE_MS);
+    });
+    expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
+  }
+
+  // Turn 2 starts without a new task list -> old all-completed list from run-1 stays hidden.
   await screen.rerender(
     <div style={{ height: "640px", width: "760px" }}>
-      <MessagesTimeline {...props} isWorking={false} />
+      <MessagesTimeline
+        {...props}
+        activeTaskList={COMPLETED_PLAN_RUN_1}
+        isWorking
+        runningRunId={RUN_2}
+        latestRun={{
+          runId: RUN_2,
+          status: "running",
+          startedAt: CREATED_AT,
+          completedAt: null,
+          turnEnded: false,
+        }}
+      />
     </div>,
   );
 
   await expect
-    .poll(() => screen.container.querySelector("[data-docked-session-todo-card='true']"))
-    .toBeNull();
+    .poll(() => screen.container.querySelector("[data-timeline-row-kind='working']"))
+    .not.toBeNull();
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
 });

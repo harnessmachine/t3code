@@ -150,7 +150,7 @@ import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
 import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
-import { DockedSessionTodoCard } from "../../custom-shell/todo/DockedSessionTodoCard";
+import { TimelineSessionTodoCard } from "../../custom-shell/todo/DockedSessionTodoCard";
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -1373,13 +1373,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
       onGrow={onFooterGrow}
     >
       {gapControls(null)}
-      {isWorking && activeTaskList !== null && activeTaskList.steps.length > 0 ? (
-        <div className="messages-timeline-row-frame">
-          <div className="chat-content-lane overflow-x-clip">
-            <DockedSessionTodoCard plan={activeTaskList} isWorking={isWorking} />
-          </div>
-        </div>
-      ) : null}
+      <TimelineSessionTodoCard
+        plan={activeTaskList}
+        isWorking={isWorking}
+        runningRunId={runningRunId}
+        latestRun={latestRun}
+        threadKey={routeThreadKey}
+      />
       {footer}
       {unmatchedPendingApprovals.length > 0 ? (
         <TimelineRowCtx value={sharedState}>
