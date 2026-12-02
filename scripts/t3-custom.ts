@@ -384,6 +384,7 @@ const handleHexSpeechRequest = Effect.fn("t3Custom.handleHexSpeechRequest")(func
     if (language) {
       upstreamUrl.searchParams.set("language", language);
     }
+    upstreamUrl.searchParams.set("process", "global");
 
     const abortController = new AbortController();
     const onDisconnect = () => abortController.abort();

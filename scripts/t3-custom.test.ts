@@ -926,7 +926,9 @@ while true; do sleep 0.05; done
           expect(transcribeReq).toBeDefined();
           expect(transcribeReq?.auth).toBe(`Bearer ${secretToken}`);
           expect(transcribeReq?.contentType).toBe("audio/wav");
-          expect(transcribeReq?.url).toBe("/transcriptions?model=gigaam_v3&language=ru");
+          expect(transcribeReq?.url).toBe(
+            "/transcriptions?model=gigaam_v3&language=ru&process=global",
+          );
           expect(transcribeReq?.body.toString("ascii", 0, 4)).toBe("RIFF");
           expect(transcribeReq?.body.toString("ascii", 8, 12)).toBe("WAVE");
           expect(transcribeReq?.body.byteLength).toBe(44 + pcmSamples.length * 2);
