@@ -1,11 +1,17 @@
-import { NodeId, PlanId, RunId, ThreadId } from "@t3tools/contracts";
+import type { LegendListRef } from "@legendapp/list/react";
+import { EnvironmentId, MessageId, NodeId, PlanId, RunId, ThreadId } from "@t3tools/contracts";
+import { type ComponentProps, createRef } from "react";
 import { expect, it } from "vite-plus/test";
 
+import { MessagesTimeline } from "../../components/chat/MessagesTimeline";
 import type { TaskListPlan } from "../../session-logic";
 import { render } from "../../../test/render";
 import { DockedSessionTodoCard } from "./DockedSessionTodoCard";
 import { LoaderGrid } from "./LoaderGrid";
 import loaderGridCss from "./loaderGrid.css?raw";
+
+const ENVIRONMENT_ID = EnvironmentId.make("environment-local");
+const CREATED_AT = "2026-03-17T19:12:28.000Z";
 
 function makePlan(steps: TaskListPlan["steps"]): TaskListPlan {
   return {
@@ -25,25 +31,77 @@ const SAMPLE_PLAN = makePlan([
   { id: "step-3", text: "Pending follow-up step", status: "pending" },
 ]);
 
-it("renders expanded by default with all steps and status icons", async () => {
-  await using screen = await render(
-    <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-default-expanded" />,
-    { router: false },
-  );
+type TimelineProps = ComponentProps<typeof MessagesTimeline>;
+type TimelineEntryItem = TimelineProps["timelineEntries"][number];
+
+function makeTimelineProps(overrides: Partial<TimelineProps> = {}): TimelineProps {
+  const userMessage: TimelineEntryItem = {
+    id: "entry-message-1",
+    kind: "message",
+    createdAt: CREATED_AT,
+    message: {
+      id: MessageId.make("message-1"),
+      role: "user",
+      text: "Implement the fix",
+      runId: null,
+      createdAt: CREATED_AT,
+      updatedAt: CREATED_AT,
+      streaming: false,
+    },
+  };
+
+  return {
+    isWorking: true,
+    activeTaskList: SAMPLE_PLAN,
+    activeTurnStartedAt: CREATED_AT,
+    listRef: createRef<LegendListRef | null>(),
+    timelineEntries: [userMessage],
+    latestRun: null,
+    turnDiffSummaries: [],
+    runs: [],
+    routeThreadKey: `environment-local:thread-${Math.random().toString(36).slice(2)}`,
+    onOpenThread: () => {},
+    onForkFromRun: async () => {},
+    supportsConversationRollback: false,
+    onRevertToTurnCount: () => {},
+    isRevertingCheckpoint: false,
+    onImageExpand: () => {},
+    activeThreadEnvironmentId: ENVIRONMENT_ID,
+    markdownCwd: undefined,
+    resolvedTheme: "dark",
+    timestampFormat: "locale",
+    workspaceRoot: undefined,
+    anchorMessageId: null,
+    onAnchorReady: () => {},
+    onAnchorSizeChanged: () => {},
+    contentInsetEndAdjustment: 0,
+    emptyPlaceholderInset: 0,
+    liveFollowEnabled: true,
+    onIsAtEndChange: () => {},
+    ...overrides,
+  };
+}
+
+it("renders all steps cleanly without a collapse button while working", async () => {
+  await using screen = await render(<DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking />, {
+    router: false,
+  });
 
   const card = screen.container.querySelector("[data-docked-session-todo-card='true']");
-  expect(card?.getAttribute("data-expanded")).toBe("true");
+  expect(card).not.toBeNull();
+  expect(card?.querySelector("button")).toBeNull();
 
   const items = screen.container.querySelectorAll("[data-docked-todo-list='true'] > li");
   expect(items).toHaveLength(3);
 
-  // Completed step has CircleCheckIcon SVG and sr-only status
+  // Completed step has checkmark SVG, muted strikethrough text, and sr-only status
   const completedItem = items[0];
   expect(completedItem?.getAttribute("data-todo-step-status")).toBe("completed");
   expect(completedItem?.querySelector("svg")).not.toBeNull();
   expect(completedItem?.querySelector("[data-loader-grid]")).toBeNull();
   expect(completedItem?.textContent).toContain("Completed:");
   expect(completedItem?.textContent).toContain("Completed step");
+  expect(completedItem?.querySelector(".line-through")).not.toBeNull();
 
   // Running step has LoaderGrid with exactly 9 cells and zero text/timer inside
   const runningItem = items[1];
@@ -55,7 +113,7 @@ it("renders expanded by default with all steps and status icons", async () => {
   expect(runningItem?.textContent).toContain("Running:");
   expect(runningItem?.textContent).toContain("Currently running step");
 
-  // Pending step has CircleIcon SVG and sr-only status
+  // Pending step has thin CircleIcon SVG and sr-only status
   const pendingItem = items[2];
   expect(pendingItem?.getAttribute("data-todo-step-status")).toBe("pending");
   expect(pendingItem?.querySelector("svg")).not.toBeNull();
@@ -64,98 +122,46 @@ it("renders expanded by default with all steps and status icons", async () => {
   expect(pendingItem?.textContent).toContain("Pending follow-up step");
 });
 
-it("returns null when plan is null or has no steps", async () => {
-  await using nullScreen = await render(
-    <DockedSessionTodoCard plan={null} threadKey="thread-null-plan" />,
+it("returns null when not working, when plan is null, or when steps are empty", async () => {
+  await using idleScreen = await render(
+    <DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking={false} />,
     { router: false },
   );
+  expect(idleScreen.container.firstElementChild).toBeNull();
+
+  await using nullScreen = await render(<DockedSessionTodoCard plan={null} isWorking />, {
+    router: false,
+  });
   expect(nullScreen.container.firstElementChild).toBeNull();
 
-  await using emptyScreen = await render(
-    <DockedSessionTodoCard plan={makePlan([])} threadKey="thread-empty-plan" />,
-    { router: false },
-  );
+  await using emptyScreen = await render(<DockedSessionTodoCard plan={makePlan([])} isWorking />, {
+    router: false,
+  });
   expect(emptyScreen.container.firstElementChild).toBeNull();
 });
 
-it("collapses to a single line on click and expands back on a second click", async () => {
-  await using screen = await render(
-    <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-toggle" />,
-    { router: false },
-  );
-
-  const collapseButton = screen.getByRole("button", {
-    name: "Collapse tasks, 1 of 3 completed",
+it("updates live step statuses while working and disappears once the turn finishes", async () => {
+  await using screen = await render(<DockedSessionTodoCard plan={SAMPLE_PLAN} isWorking />, {
+    router: false,
   });
-  await collapseButton.click();
 
-  const card = screen.container.querySelector("[data-docked-session-todo-card='true']");
-  expect(card?.getAttribute("data-expanded")).toBe("false");
-  expect(screen.container.querySelector("[data-docked-todo-list='true']")).toBeNull();
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).not.toBeNull();
 
-  const expandButton = screen.getByRole("button", {
-    name: "Expand tasks, 1 of 3 completed",
-  });
-  await expect.element(expandButton).toBeVisible();
-  expect(expandButton.element().textContent).toContain("Currently running step");
-  expect(expandButton.element().textContent).toContain("1/3");
-  expect(expandButton.element().querySelector("[data-loader-grid='dots']")).not.toBeNull();
-
-  await expandButton.click();
-
-  expect(card?.getAttribute("data-expanded")).toBe("true");
-  expect(screen.container.querySelectorAll("[data-docked-todo-list='true'] > li")).toHaveLength(3);
-});
-
-it("shows All done in collapsed state when every step is completed", async () => {
-  const donePlan = makePlan([
-    { id: "done-1", text: "First done", status: "completed" },
-    { id: "done-2", text: "Second done", status: "completed" },
+  const updatedPlan = makePlan([
+    { id: "step-1", text: "Completed step", status: "completed" },
+    { id: "step-2", text: "Currently running step", status: "completed" },
+    { id: "step-3", text: "Pending follow-up step", status: "running" },
   ]);
+  await screen.rerender(<DockedSessionTodoCard plan={updatedPlan} isWorking />);
 
-  await using screen = await render(
-    <DockedSessionTodoCard plan={donePlan} threadKey="thread-all-done" />,
-    { router: false },
-  );
+  const items = screen.container.querySelectorAll("[data-docked-todo-list='true'] > li");
+  expect(items[1]?.getAttribute("data-todo-step-status")).toBe("completed");
+  expect(items[2]?.getAttribute("data-todo-step-status")).toBe("running");
+  expect(items[2]?.querySelector("[data-loader-grid='dots']")).not.toBeNull();
 
-  await screen.getByRole("button", { name: "Collapse tasks, 2 of 2 completed" }).click();
-
-  const expandButton = screen.getByRole("button", {
-    name: "Expand tasks, 2 of 2 completed",
-  });
-  expect(expandButton.element().textContent).toContain("All done");
-  expect(expandButton.element().textContent).toContain("2/2");
-  expect(expandButton.element().querySelector("[data-loader-grid]")).toBeNull();
-});
-
-it("persists expanded state per threadKey and opens a new thread expanded", async () => {
-  await using screen = await render(
-    <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-alpha" />,
-    { router: false },
-  );
-
-  await screen.getByRole("button", { name: "Collapse tasks, 1 of 3 completed" }).click();
-  expect(
-    screen.container
-      .querySelector("[data-docked-session-todo-card='true']")
-      ?.getAttribute("data-expanded"),
-  ).toBe("false");
-
-  // Switching to a fresh thread opens expanded by default
-  await screen.rerender(<DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-beta" />);
-  expect(
-    screen.container
-      .querySelector("[data-docked-session-todo-card='true']")
-      ?.getAttribute("data-expanded"),
-  ).toBe("true");
-
-  // Switching back restores thread-alpha's collapsed state
-  await screen.rerender(<DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-alpha" />);
-  expect(
-    screen.container
-      .querySelector("[data-docked-session-todo-card='true']")
-      ?.getAttribute("data-expanded"),
-  ).toBe("false");
+  // Turn finishes -> card automatically disappears
+  await screen.rerender(<DockedSessionTodoCard plan={updatedPlan} isWorking={false} />);
+  expect(screen.container.querySelector("[data-docked-session-todo-card='true']")).toBeNull();
 });
 
 it("supports dots, drive, and orbit LoaderGrid variants and reduced-motion CSS", async () => {
@@ -194,51 +200,48 @@ it("supports dots, drive, and orbit LoaderGrid variants and reduced-motion CSS",
   expect(loaderGridCss).toContain("t3-custom-pixel-on");
 });
 
-it("keeps keyboard focus on the same toggle button element across collapse and expand", async () => {
+it("renders inside MessagesTimeline below the live working/thinking activity and hides when idle", async () => {
+  const props = makeTimelineProps();
   await using screen = await render(
-    <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-focus-stability" />,
-    { router: false },
-  );
-
-  const toggleButton = screen.getByRole("button", {
-    name: "Collapse tasks, 1 of 3 completed",
-  });
-  const buttonEl = toggleButton.element() as HTMLButtonElement;
-  buttonEl.focus();
-  expect(document.activeElement).toBe(buttonEl);
-
-  await toggleButton.click();
-  expect(document.activeElement).toBe(buttonEl);
-  expect(buttonEl.getAttribute("aria-expanded")).toBe("false");
-
-  const expandButton = screen.getByRole("button", {
-    name: "Expand tasks, 1 of 3 completed",
-  });
-  expect(expandButton.element()).toBe(buttonEl);
-  await expandButton.click();
-  expect(document.activeElement).toBe(buttonEl);
-  expect(buttonEl.getAttribute("aria-expanded")).toBe("true");
-});
-
-it("grows the parent composer stack container height when the docked todo card appears", async () => {
-  await using screen = await render(
-    <div data-chat-composer-stack="true" style={{ width: "420px" }}>
-      <DockedSessionTodoCard plan={null} threadKey="thread-composer-height" />
-      <div style={{ height: "64px" }}>Composer body</div>
+    <div style={{ height: "640px", width: "760px" }}>
+      <MessagesTimeline {...props} />
     </div>,
-    { router: false },
   );
 
-  const stackEl = screen.container.querySelector<HTMLElement>("[data-chat-composer-stack='true']")!;
-  const heightWithoutCard = stackEl.getBoundingClientRect().height;
+  await expect
+    .poll(() => screen.container.querySelector("[data-docked-session-todo-card='true']"))
+    .not.toBeNull();
 
+  const workingRow = screen.container.querySelector<HTMLElement>(
+    "[data-timeline-row-kind='working']",
+  );
+  const thinkingRow = screen.container.querySelector<HTMLElement>(
+    "[data-timeline-row-kind='thinking']",
+  );
+  const todoCard = screen.container.querySelector<HTMLElement>(
+    "[data-docked-session-todo-card='true']",
+  );
+
+  expect(workingRow).not.toBeNull();
+  expect(thinkingRow).not.toBeNull();
+  expect(todoCard).not.toBeNull();
+
+  // Todo card appears below the working header and thinking/activity row
+  expect(todoCard!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+    workingRow!.getBoundingClientRect().bottom - 1,
+  );
+  expect(todoCard!.getBoundingClientRect().top).toBeGreaterThanOrEqual(
+    thinkingRow!.getBoundingClientRect().bottom - 1,
+  );
+
+  // When the agent finishes working, the todo card automatically disappears
   await screen.rerender(
-    <div data-chat-composer-stack="true" style={{ width: "420px" }}>
-      <DockedSessionTodoCard plan={SAMPLE_PLAN} threadKey="thread-composer-height" />
-      <div style={{ height: "64px" }}>Composer body</div>
+    <div style={{ height: "640px", width: "760px" }}>
+      <MessagesTimeline {...props} isWorking={false} />
     </div>,
   );
 
-  const heightWithCard = stackEl.getBoundingClientRect().height;
-  expect(heightWithCard).toBeGreaterThan(heightWithoutCard);
+  await expect
+    .poll(() => screen.container.querySelector("[data-docked-session-todo-card='true']"))
+    .toBeNull();
 });

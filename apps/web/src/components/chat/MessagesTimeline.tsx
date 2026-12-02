@@ -59,7 +59,7 @@ import {
   type LegendListRef,
   type MaintainScrollAtEndOptions,
 } from "@legendapp/list/react";
-import { type PendingApproval, type TimelineEntry } from "../../session-logic";
+import { type PendingApproval, type TaskListPlan, type TimelineEntry } from "../../session-logic";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import { type ChatFileAttachment, type TurnDiffSummary } from "../../types";
 import {
@@ -150,6 +150,7 @@ import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
 import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
+import { DockedSessionTodoCard } from "../../custom-shell/todo/DockedSessionTodoCard";
 
 function timelineListStateFor(identity: string): {
   readonly identity: string;
@@ -252,6 +253,7 @@ interface MessagesTimelineProps {
   ) => boolean;
   onReplyToResponse?: TimelineRowSharedState["onReplyToResponse"];
   isWorking: boolean;
+  activeTaskList?: TaskListPlan | null;
   /** The thread is catching up from a cached copy, whose working state may be stale. */
   syncing?: boolean;
   runlessWorkActive?: boolean;
@@ -378,6 +380,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onCiteAssistantText,
   onReplyToResponse,
   isWorking,
+  activeTaskList = null,
   syncing = false,
   runlessWorkActive = false,
   activeTurnStartedAt = null,
@@ -1370,6 +1373,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
       onGrow={onFooterGrow}
     >
       {gapControls(null)}
+      {isWorking && activeTaskList !== null && activeTaskList.steps.length > 0 ? (
+        <div className="messages-timeline-row-frame">
+          <div className="chat-content-lane overflow-x-clip">
+            <DockedSessionTodoCard plan={activeTaskList} isWorking={isWorking} />
+          </div>
+        </div>
+      ) : null}
       {footer}
       {unmatchedPendingApprovals.length > 0 ? (
         <TimelineRowCtx value={sharedState}>
